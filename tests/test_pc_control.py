@@ -1,0 +1,422 @@
+"""Unit tests for pc_control coordinate mapping, Win32 input, vision, and agent loop."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, call, patch
+
+from PIL import Image, ImageDraw
+import pytest
+
+from pc_control.agent import AgentConfig, AutomationAgent
+from pc_control.controller import InputController, _INPUT, _send_unicode_char
+from pc_control.screen import (
+    MonitorInfo,
+    WindowInfo,
+    compute_frame_diff,
+    image_to_base64,
+    normalized_to_screen,
+    rank_windows,
+)
+from pc_control.uia import UIAutomationDetector
+from pc_control.vision import (
+    TextElement,
+    VLMClient,
+    _extract_json,
+    annotate_som,
+    find_text_matches,
+    match_template,
+    merge_elements,
+)
+
+
+def test_normalized_to_screen_single_and_multi_monitor() -> None:
+    mon = MonitorInfo(index=1, left=0, top=0, width=1920, height=1080)
+    assert normalized_to_screen(0, 0, mon) == (0, 0)
+    assert normalized_to_screen(1000, 1000, mon) == (1919, 1079)
+    assert normalized_to_screen(500, 500, mon) == (960, 540)
+
+    mon2 = MonitorInfo(index=2, left=-1920, top=100, width=1920, height=1080)
+    assert normalized_to_screen(-50, 1500, mon2) == (-1920, 1179)
+
+
+def test_image_to_base64_resizes_when_exceeding_max_width() -> None:
+    img = Image.new("RGB", (2560, 1440), color=(20, 40, 60))
+    b64, scale = image_to_base64(img, max_width=1280)
+    assert len(b64) > 0
+    assert abs(scale - 0.5) < 1e-6
+
+
+def test_find_text_matches_and_som_annotation() -> None:
+    elements = [
+        TextElement(1, "确定", 0.98, (10, 10, 50, 30), (30, 20)),
+        TextElement(2, "取消操作", 0.95, (60, 10, 120, 30), (90, 20)),
+    ]
+    assert find_text_matches(elements, "确定", exact=True) == [elements[0]]
+    assert find_text_matches(elements, "取消", exact=False) == [elements[1]]
+    assert find_text_matches(elements, "取消", exact=True) == []
+
+    img = Image.new("RGB", (200, 100), color=(255, 255, 255))
+    annotated = annotate_som(img, elements, highlight_point=(30, 20))
+    assert annotated.size == (200, 100)
+
+
+def test_extract_json_handles_fences() -> None:
+    raw = '```json\n{"action": "click", "nx": 500, "ny": 200}\n```'
+    parsed = _extract_json(raw)
+    assert parsed["action"] == "click"
+    assert parsed["nx"] == 500
+
+
+def test_execute_action_dispatches_click_element_and_done() -> None:
+    controller = MagicMock()
+    ocr = MagicMock()
+    agent = AutomationAgent(
+        controller=controller,
+        ocr=ocr,
+        config=AgentConfig(dry_run=False, use_uia=False),
+    )
+    mon = MonitorInfo(index=1, left=100, top=50, width=1920, height=1080)
+    elements = [TextElement(7, "登录", 0.99, (200, 300, 260, 330), (230, 315))]
+
+    done, log = agent.execute_action(
+        {"action": "click_element", "element_id": 7, "button": "left", "clicks": 1, "reason": "login"},
+        elements,
+        mon,
+    )
+    assert not done
+    assert "登录" in log
+    controller.click.assert_called_once_with(330, 365, button="left", clicks=1)
+
+    done2, log2 = agent.execute_action({"action": "done", "summary": "finished"}, elements, mon)
+    assert done2
+    assert "finished" in log2
+
+
+def test_win32_input_struct_size_and_utf16_encoding() -> None:
+    expected_size = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+    assert ctypes.sizeof(_INPUT) == expected_size
+
+    sent_counts: list[int] = []
+
+    def _fake_send_input(n: int, arr: object, size: int) -> int:
+        assert size == expected_size
+        sent_counts.append(n)
+        return n
+
+    with patch("pc_control.controller.ctypes.windll.user32.SendInput", side_effect=_fake_send_input):
+        assert _send_unicode_char("你") is True
+        assert _send_unicode_char("🚀") is True
+
+    # BMP character = 1 UTF-16 unit (down + up = 2); emoji surrogate pair = 2 units (4 events)
+    assert sent_counts == [2, 4]
+
+
+def test_clipboard_type_text_restores_previous_clipboard() -> None:
+    with (
+        patch("pc_control.controller.pyperclip.paste", return_value="old_clip") as mock_paste,
+        patch("pc_control.controller.pyperclip.copy") as mock_copy,
+        patch("pc_control.controller.pyautogui.hotkey") as mock_hotkey,
+        patch("pc_control.controller.time.sleep"),
+    ):
+        ctrl = InputController()
+        ctrl.type_text("你好世界", use_clipboard=True)
+
+    mock_paste.assert_called_once()
+    mock_hotkey.assert_called_once_with("ctrl", "v")
+    assert mock_copy.call_args_list == [call("你好世界"), call("old_clip")]
+
+
+def test_compute_frame_diff() -> None:
+    black = Image.new("RGB", (320, 180), color=(0, 0, 0))
+    white = Image.new("RGB", (320, 180), color=(255, 255, 255))
+    assert compute_frame_diff(black, black) == 0.0
+    assert compute_frame_diff(black, white) > 0.2
+
+
+def test_merge_elements_dedup_and_enrichment() -> None:
+    uia_els = [
+        TextElement(1, "Button", 1.0, (10, 10, 90, 40), (50, 25), control_type="Button", source="uia"),
+        TextElement(2, "Username", 1.0, (10, 60, 150, 90), (80, 75), control_type="Edit", source="uia"),
+    ]
+    ocr_els = [
+        TextElement(1, "Submit", 0.95, (20, 15, 80, 35), (50, 25)),
+        TextElement(2, "Username", 0.92, (15, 65, 95, 85), (55, 75)),
+        TextElement(3, "Forgot?", 0.90, (200, 100, 260, 120), (230, 110)),
+    ]
+
+    merged = merge_elements(uia_els, ocr_els)
+    assert len(merged) == 3
+    assert [el.index for el in merged] == [1, 2, 3]
+    assert merged[0].text == "Submit"
+    assert merged[0].source == "uia"
+    assert merged[1].text == "Username"
+    assert merged[2].text == "Forgot?"
+    assert merged[2].source == "ocr"
+
+
+def test_match_template_finds_icon() -> None:
+    canvas = Image.new("RGB", (200, 150), color=(25, 30, 40))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([80, 50, 99, 69], fill=(220, 180, 40))
+    draw.line([82, 52, 97, 67], fill=(20, 20, 20), width=2)
+
+    needle = canvas.crop((80, 50, 100, 70))
+    matches = match_template(canvas, needle, threshold=0.95)
+    assert len(matches) == 1
+    assert abs(matches[0].center[0] - 90) <= 1
+    assert abs(matches[0].center[1] - 60) <= 1
+    assert matches[0].source == "template"
+
+
+def test_agent_stuck_detection_and_trace_output(tmp_path: Path) -> None:
+    controller = MagicMock()
+    ocr = MagicMock()
+    ocr.detect.return_value = []
+    vlm = MagicMock()
+    vlm.decide_action.return_value = {"action": "click", "nx": 500, "ny": 500, "reason": "retry"}
+
+    static_img = Image.new("RGB", (400, 300), color=(30, 30, 30))
+    mon = MonitorInfo(index=1, left=0, top=0, width=400, height=300)
+
+    agent = AutomationAgent(
+        controller=controller,
+        ocr=ocr,
+        vlm=vlm,
+        config=AgentConfig(
+            max_steps=5,
+            max_stuck_steps=2,
+            diff_threshold=0.005,
+            trace_dir=str(tmp_path),
+            use_uia=False,
+        ),
+    )
+
+    with (
+        patch.object(agent, "_capture", return_value=(static_img, mon, None)),
+        patch.object(agent, "_wait_for_ui_settle", return_value=0.0),
+    ):
+        history = agent.run_task("test stuck")
+
+    assert vlm.decide_action.call_count == 2
+    assert "STUCK" in history[-1]
+    assert (tmp_path / "step_01.png").exists()
+    assert (tmp_path / "step_02.png").exists()
+    lines = (tmp_path / "trace.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["step"] == 1
+
+
+def test_find_text_matches_prefers_exact_and_smaller_child() -> None:
+    elements = [
+        TextElement(1, "pc_control_backup", 0.99, (100, 100, 300, 120), (200, 110), control_type="Text", source="ocr"),
+        TextElement(2, "pc_control", 1.0, (100, 140, 900, 170), (500, 155), control_type="ListItem", source="uia"),
+        TextElement(3, "pc_control", 1.0, (100, 140, 220, 170), (160, 155), control_type="Edit", source="uia"),
+    ]
+    matches = find_text_matches(elements, "pc_control", exact=False)
+    assert [el.index for el in matches] == [3, 2, 1]
+
+
+def test_rank_windows_exact_match_and_filters_slivers() -> None:
+    windows = [
+        WindowInfo(1, "抖音菜单", 1120, 116, 3, 675, is_minimized=False),
+        WindowInfo(2, "抖音挂件", 991, 0, 929, 152, is_minimized=False),
+        WindowInfo(3, "抖音", -32000, -32000, 160, 28, is_minimized=True),
+    ]
+    # Empty query preserves original Z-order for list-windows
+    assert [w.hwnd for w in rank_windows(windows, "")] == [1, 2, 3]
+    # Searching "抖音" filters out 3px sliver and ranks exact "抖音" ahead of "抖音挂件"
+    ranked = rank_windows(windows, "抖音")
+    assert [w.hwnd for w in ranked] == [3, 2]
+
+
+def test_vlm_client_ping_and_missing_key_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PC_CONTROL_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="Missing API key"):
+        VLMClient()
+
+    fake_resp = MagicMock()
+    fake_resp.choices = [MagicMock(message=MagicMock(content="OK"))]
+    fake_client = MagicMock()
+    fake_client.chat.completions.create.return_value = fake_resp
+
+    with patch("pc_control.vision.OpenAI", return_value=fake_client) as mock_openai:
+        client = VLMClient(api_key="test-key", base_url="https://example.test/v1", model="test-vl")
+        reply = client.ping()
+
+    assert reply == "OK"
+    assert client.base_url == "https://example.test/v1"
+    mock_openai.assert_called_once_with(api_key="test-key", base_url="https://example.test/v1")
+    call_kwargs = fake_client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["model"] == "test-vl"
+    content_parts = call_kwargs["messages"][0]["content"]
+    assert any(part.get("type") == "image_url" for part in content_parts)
+
+
+def test_uia_reads_edit_value_property() -> None:
+    def _make_rect(left: int, top: int, right: int, bottom: int) -> MagicMock:
+        r = MagicMock()
+        r.left, r.top, r.right, r.bottom = left, top, right, bottom
+        return r
+
+    def _make_edit(name: str, value: str, bbox: tuple[int, int, int, int]) -> MagicMock:
+        ctrl = MagicMock()
+        ctrl.ControlTypeName = "EditControl"
+        ctrl.IsOffscreen = False
+        ctrl.IsEnabled = True
+        ctrl.Name = name
+        ctrl.BoundingRectangle = _make_rect(*bbox)
+        ctrl.GetPropertyValue.return_value = value
+        ctrl.GetChildren.return_value = []
+        return ctrl
+
+    cell_edit = _make_edit("名称", "pc_control", (100, 200, 220, 230))
+    multiline_edit = _make_edit("文本编辑器", "line1\nline2", (100, 250, 500, 450))
+
+    root = MagicMock()
+    root.ControlTypeName = "WindowControl"
+    root.IsOffscreen = False
+    root.IsEnabled = True
+    root.GetChildren.return_value = [cell_edit, multiline_edit]
+
+    mock_auto = MagicMock()
+    mock_auto.PropertyId.ValueValueProperty = 30045
+    mock_auto.ControlFromHandle.return_value = root
+
+    detector = UIAutomationDetector()
+    els = detector._collect(
+        mock_auto,
+        MonitorInfo(1, 0, 0, 1920, 1080),
+        hwnd=123,
+        max_depth=4,
+        max_elements=50,
+        timeout_seconds=1.0,
+    )
+    assert [el.text for el in els] == ["pc_control", "文本编辑器"]
+    cell_edit.GetPropertyValue.assert_called_once_with(30045)
+
+
+def test_execute_action_normalizes_vlm_aliases() -> None:
+    controller = MagicMock()
+    ocr = MagicMock()
+    agent = AutomationAgent(
+        controller=controller,
+        ocr=ocr,
+        config=AgentConfig(dry_run=False, use_uia=False),
+    )
+    mon = MonitorInfo(index=1, left=100, top=50, width=1920, height=1080)
+    elements = [TextElement(7, "pc_control", 1.0, (200, 300, 260, 330), (230, 315))]
+
+    dbl = {"action": "double_click", "element_id": 7, "reason": "open"}
+    assert agent._resolve_action_point(dbl, elements, mon) == (230, 315)
+    done, _ = agent.execute_action(dbl, elements, mon)
+    assert not done
+    controller.click.assert_called_once_with(330, 365, button="left", clicks=2)
+
+    controller.reset_mock()
+    done_r, _ = agent.execute_action({"action": "right_click", "element_id": 7}, elements, mon)
+    assert not done_r
+    controller.click.assert_called_once_with(330, 365, button="right", clicks=1)
+
+    assert agent._resolve_action_point({"action": "click", "element_id": 7}, elements, mon) == (230, 315)
+
+    done_f, log_f = agent.execute_action({"action": "finish", "summary": "ok"}, elements, mon)
+    assert done_f
+    assert "ok" in log_f
+
+
+def test_uia_first_skips_ocr_and_click_text_falls_back_to_ocr() -> None:
+    controller = MagicMock()
+    ocr = MagicMock()
+    ocr.detect.return_value = [
+        TextElement(1, "OCR_ONLY_BTN", 0.96, (200, 100, 300, 130), (250, 115)),
+    ]
+
+    uia_els = [
+        TextElement(i + 1, "Save" if i == 0 else f"Item{i}", 1.0, (10, i * 25, 80, i * 25 + 20), (45, i * 25 + 10), source="uia")
+        for i in range(10)
+    ]
+    uia = MagicMock()
+    uia.detect.return_value = uia_els
+
+    img = Image.new("RGB", (400, 300), color=(20, 20, 20))
+    mon = MonitorInfo(index=1, left=0, top=0, width=400, height=300)
+
+    agent = AutomationAgent(
+        controller=controller,
+        ocr=ocr,
+        uia=uia,
+        config=AgentConfig(dry_run=False, use_uia=True),
+    )
+
+    with patch.object(agent, "_capture", return_value=(img, mon, 999)):
+        ok_uia = agent.click_text("Save")
+        assert ok_uia is True
+        assert ocr.detect.call_count == 0
+        controller.click.assert_called_once_with(45, 10, clicks=1)
+
+        controller.reset_mock()
+        ok_ocr = agent.click_text("OCR_ONLY_BTN")
+        assert ok_ocr is True
+        assert ocr.detect.call_count == 1
+        controller.click.assert_called_once_with(250, 115, clicks=1)
+
+
+def test_vlm_client_image_width_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PC_CONTROL_IMAGE_WIDTH", raising=False)
+    with patch("pc_control.vision.OpenAI"):
+        c_default = VLMClient(api_key="test-key")
+        assert c_default.image_max_width == 1024
+        assert c_default.image_quality == 75
+
+        monkeypatch.setenv("PC_CONTROL_IMAGE_WIDTH", "1280")
+        c_env = VLMClient(api_key="test-key")
+        assert c_env.image_max_width == 1280
+
+
+def test_vlm_history_omits_raw_pixel_coords() -> None:
+    controller = MagicMock()
+    ocr = MagicMock()
+    ocr.detect.return_value = []
+    seen_histories: list[list[str]] = []
+
+    def _decide_side_effect(**kwargs: object) -> dict[str, object]:
+        seen_histories.append(list(kwargs["history"]))  # type: ignore[arg-type]
+        if len(seen_histories) == 1:
+            return {"action": "click", "nx": 250, "ny": 500, "clicks": 2, "reason": "try"}
+        return {"action": "done", "summary": "ok"}
+
+    vlm = MagicMock()
+    vlm.decide_action.side_effect = _decide_side_effect
+
+    img = Image.new("RGB", (400, 300), color=(30, 30, 30))
+    mon = MonitorInfo(index=1, left=100, top=200, width=1920, height=1080)
+
+    agent = AutomationAgent(
+        controller=controller,
+        ocr=ocr,
+        vlm=vlm,
+        config=AgentConfig(max_steps=4, use_uia=False),
+    )
+
+    with (
+        patch.object(agent, "_capture", return_value=(img, mon, None)),
+        patch.object(agent, "_wait_for_ui_settle", return_value=0.1),
+    ):
+        history = agent.run_task("open")
+
+    assert len(seen_histories) == 2
+    assert seen_histories[0] == []
+    step2_history_text = "\n".join(seen_histories[1])
+    assert "normalized=(250, 500)" in step2_history_text
+    assert "580" not in step2_history_text
+    assert "740" not in step2_history_text
+    assert "DONE: ok" in history[-1]
+
+
+
+
+

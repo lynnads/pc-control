@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pc-control"
+version = "0.1.0"
+description = "Windows hybrid UIA + OCR + OpenCV + VLM desktop GUI automation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "mss>=9.0.1",
+    "Pillow>=10.0.0",
+    "opencv-python>=4.9.0",
+    "numpy>=1.26.0",
+    "rapidocr-onnxruntime>=1.3.0",
+    "pyautogui>=0.9.54",
+    "pyperclip>=1.8.2",
+    "pynput>=1.7.6",
+    "openai>=1.30.0",
+    "python-dotenv>=1.0.0",
+    "uiautomation>=2.0.20",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+pc-control = "pc_control.agent:main"
+
+[tool.setuptools.packages.find]
+include = ["pc_control*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

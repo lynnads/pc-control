@@ -1,0 +1,288 @@
+# pc-control
+
+基于 **Windows UI Automation (UIA) + RapidOCR + OpenCV 模板匹配 + 视觉大模型 (VLM)** 的混合式 Windows 桌面 GUI 自动化控制工具。
+
+既支持“零模型调用”的毫秒级本地精确点击与模板定位，也支持用自然语言驱动多步桌面交互，并内置高分屏 DPI 对齐、窗口绑定、中文/Emoji 稳定输入与全局急停保护。
+
+---
+
+## 核心特性
+
+- **分层混合感知（UIA 优先 + OCR 按需回退）**
+  - 原生桌面程序优先通过 Windows UI Automation 提取交互控件（支持读取 `EditControl` / `ComboBoxControl` 的 `ValueValueProperty` 文本）；
+  - 当 UIA 抓到的控件不足（默认 `< 10` 个）或 `click-text` 未在 UIA 中命中目标时，自动回退调用 **RapidOCR** 补全文字定位，并通过 IoU 去重与文本融合统一编号 `[1..N]`；
+  - 支持 OpenCV `TM_CCOEFF_NORMED` + NMS 图标模板匹配，解决无文字按钮定位问题。
+- **任意 OpenAI 兼容视觉大模型（VLM）自主循环**
+  - 支持 OpenAI、阿里云百炼（通义千问 VL）、硅基流动（SiliconFlow）、智谱 GLM-4V、本地 Ollama 等所有兼容 Chat Completions 多模态接口；
+  - 自动压缩截屏尺寸（默认宽 `1024px`、JPEG `75`）与 Set-of-Mark（SoM）编号标注，优先使用 `click_element [id]` 精确命中，并对常见模型动作别名（如 `double_click`、`right_click`、`finish`）自动兼容。
+- **高可靠 Windows 64 位模拟输入**
+  - 修复并采用标准 64 位 Win32 `INPUT` 结构体（`40` 字节对齐）+ `SendInput` 发送 `KEYEVENTF_UNICODE`（UTF-16LE 编码，支持中文与非 BMP Emoji 代理对）；
+  - 若 `SendInput` 失败自动降级至剪贴板 `Ctrl+V` 粘贴，并在 `finally` 中恢复原剪贴板文本内容，不污染用户剪贴板；
+  - 支持高分屏 Per-Monitor DPI Awareness（`SetProcessDpiAwarenessContext(-4)`），保障多显示器与缩放屏下截屏坐标和鼠标物理像素 1:1 对齐。
+- **安全与可观测性**
+  - **全局急停**：后台监听 **`F12`** 键 + PyAutoGUI 屏幕左上角 `(0, 0)` 防误触触发；
+  - **窗口绑定与还原**：支持 `--window` 子串匹配（自动过滤 `<50px` 的细长浮窗/菜单并优先精确标题），自动还原最小化窗口并按 DWM 扩展边框截图；
+  - **卡死检测与 Trace 追溯**：基于帧差 (`compute_frame_diff`) 等待界面稳定，连续无变化自动 `STUCK` 中止；支持 `--dry-run` 预演与 `--trace-dir` 导出带颜色标注框的 `step_XX.png` 及耗时日志 `trace.jsonl`。
+
+---
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    A["1. Observe<br/>DPI 对齐截图 / 窗口定位"] --> B["2. Perceive<br/>UIA 控件树 (优先)"]
+    B -->|"控件充足 (>=10)"| D["3. Locate / Think<br/>文本匹配 / 模板匹配 / VLM 决策"]
+    B -->|"控件稀疏 或 未命中"| C["RapidOCR 补全 + IoU 融合"]
+    C --> D
+    D --> E["4. Act<br/>SendInput / PyAutoGUI 执行"]
+    E --> F["5. Verify<br/>帧差检测界面变化 / 卡死保护"]
+    F -->|"未完成 & 未超步数"| A
+    F -->|"done / STUCK"| G["输出历史 & Trace 日志"]
+```
+
+---
+
+## 环境要求与安装
+
+- **操作系统**：Windows 10 / Windows 11（64 位推荐；核心输入与 UIA 依赖 Win32 API）
+- **Python 版本**：Python 3.10 及以上（已在 Python 3.12 上验证通过）
+
+### 1. 获取代码并安装依赖
+
+```powershell
+git clone https://github.com/lynnads/pc-control.git
+cd pc-control
+pip install -r requirements.txt
+```
+
+> 如需在离线单元测试或开发中运行 `pytest`，或国内网络下载依赖较慢，可使用镜像：
+> ```powershell
+> pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
+> ```
+
+### 2. 推荐：安装全局命令行入口 `pc-control`
+
+以可编辑模式安装后，可在**任意目录**直接执行 `pc-control ...`，无需每次切换回项目根目录运行 `python -m pc_control.agent ...`：
+
+```powershell
+pip install -e .
+pc-control --help
+```
+
+---
+
+## 视觉模型（VLM）配置
+
+如果只使用本地 `list-windows`、`click-text`、`click-template` 功能，**无需配置 API Key**。  
+如果需要使用自然语言自主任务 `run`（或 `check-vlm`），请先配置 `.env`：
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+### 环境变量说明
+
+| 变量名 | 必填 | 默认值 | 说明 |
+|---|---|---|---|
+| `PC_CONTROL_API_KEY` | 是（用 VLM 时） | - | OpenAI 兼容接口密钥（也可回退读取 `OPENAI_API_KEY`） |
+| `PC_CONTROL_BASE_URL` | 否 | OpenAI 官方地址 | 兼容接口 `Base URL`（也可回退读取 `OPENAI_BASE_URL`） |
+| `PC_CONTROL_MODEL` | 否 | `gpt-4o-mini` | 支持视觉输入（`image_url`）的模型名称 |
+| `PC_CONTROL_IMAGE_WIDTH` | 否 | `1024` | 发送给 VLM 的截图最大宽度（降低宽度可明显减少视觉 token 与首字延迟） |
+
+### 常见兼容平台预设参考
+
+| 平台 | `PC_CONTROL_BASE_URL` | 推荐 `PC_CONTROL_MODEL` |
+|---|---|---|
+| **SiliconFlow（硅基流动）** | `https://api.siliconflow.cn/v1` | `Qwen/Qwen3-VL-30B-A3B-Instruct`（MoE 速度快）/ `Qwen/Qwen3-VL-32B-Instruct` / `Qwen/Qwen3-VL-8B-Instruct` |
+| **阿里云百炼（DashScope）** | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-vl-max` |
+| **智谱 AI（Zhipu）** | `https://open.bigmodel.cn/api/paas/v4` | `glm-4v-flash` |
+| **OpenAI** | `https://api.openai.com/v1` | `gpt-4o-mini` / `gpt-4o` |
+| **本地 Ollama** | `http://127.0.0.1:11434/v1` | `qwen2.5vl:7b`（`PC_CONTROL_API_KEY=ollama`） |
+
+> 安全提示：`.env` 已加入 `.gitignore`，切勿将包含真实密钥的 `.env` 提交到代码仓库。
+
+---
+
+## 命令行（CLI）使用指南
+
+安装 `pip install -e .` 后可使用 `pc-control <子命令>`；未安装时在项目根目录使用 `python -m pc_control.agent <子命令>`。
+
+### 1. 列出当前桌面可见窗口
+
+```powershell
+pc-control list-windows
+```
+示例输出：
+```text
+HWND=396810  (0,0 1920x1032)  Windows PowerShell
+HWND=265180  (8,1 1904x1023)  AndroidCapture - 文件资源管理器
+HWND=198070  (-31993,-32000 146x28) [minimized]  Clash Verge
+```
+
+### 2. 纯本地文字定位与点击（零 VLM 开销）
+
+```powershell
+# 先用 --dry-run 预演定位并输出标注图（不真点击）
+pc-control click-text "pc_control" --window "文件资源管理器" --dry-run --trace-dir traces/test_cell
+
+# 确认落点准确后真实双击打开文件夹
+pc-control click-text "pc_control" --clicks 2 --window "文件资源管理器"
+
+# 强制开启 OCR 叠加或完全关闭 UIA（适合自绘界面/游戏/模拟器）
+pc-control click-text "开始游戏" --window "MuMu" --no-uia
+pc-control click-text "设置" --window "记事本" --force-ocr --exact
+```
+
+常用参数：
+- `--exact`：精确匹配文本（默认不区分大小写子串匹配，优先精确与小控件）
+- `--clicks N`：点击次数（如 `2` 为双击）
+- `--window TITLE`：按窗口标题子串自动前置并截取该窗口（支持最小化自动还原）
+- `--monitor N`：未指定 `--window` 时的显示器编号（默认 `1`）
+- `--no-uia`：禁用 UIA，直接走 RapidOCR
+- `--force-ocr`：即使 UIA 已检测到控件，也强制叠加 RapidOCR
+- `--dry-run`：仅定位与生成 Trace，不执行真实鼠标/键盘操作
+- `--trace-dir DIR`：保存调试截图与 `trace.jsonl`
+
+### 3. OpenCV 图标模板匹配点击
+
+适用于没有文字的纯图标按钮（先将目标小图标截图保存为如 `icon.png`）：
+
+```powershell
+pc-control click-template icon.png --window "文件资源管理器" --threshold 0.85 --dry-run --trace-dir traces/tpl
+pc-control click-template icon.png --window "文件资源管理器" --clicks 1
+```
+
+### 4. 检查 VLM 接口连通性
+
+```powershell
+pc-control check-vlm
+```
+成功后会输出当前加载的模型、Base URL 以及 `VLM OK: OK`。
+
+### 5. 自然语言多步自主执行（VLM 闭环）
+
+```powershell
+# 先预演（--dry-run）查看模型第 1 步决策
+pc-control run "双击打开 pc_control 文件夹" --window "文件资源管理器" --max-steps 4 --trace-dir traces/vlm_dry --dry-run
+
+# 确认无误后真实执行
+pc-control run "双击打开 pc_control 文件夹" --window "文件资源管理器" --max-steps 4 --trace-dir traces/vlm_run
+```
+
+运行过程中终端会实时打印每一步的分阶段耗时：
+```text
+[Step 1/4] Observing & thinking...
+[Step 1] click_element [37] 'pc_control' at (473, 229) | 双击打开 pc_control 文件夹 (uia=625ms ocr=0ms vlm=3159ms)
+[Step 2/4] Observing & thinking...
+[Step 2] DONE: 文件夹 pc_control 已成功双击打开。 (uia=427ms ocr=0ms vlm=1805ms)
+```
+
+---
+
+## Python API 示例
+
+### 1. 基础鼠标与中文/Emoji 键盘输入
+
+```python
+import time
+from pc_control.controller import FailsafeGuard, InputController
+
+with FailsafeGuard(stop_key="f12") as guard:
+    ctrl = InputController(stop_event=guard.stop_event)
+    time.sleep(2)
+    ctrl.type_text("你好 pc-control 🚀", press_enter=True)
+    ctrl.hotkey("ctrl", "s")
+```
+
+### 2. 调用本地快路径或 VLM 自主任务
+
+```python
+from dotenv import load_dotenv
+from pc_control.agent import AgentConfig, AutomationAgent
+from pc_control.controller import FailsafeGuard, InputController
+from pc_control.screen import enable_dpi_awareness
+from pc_control.vision import LocalOCR, VLMClient
+
+load_dotenv()
+enable_dpi_awareness()
+
+config = AgentConfig(window_title="记事本", max_steps=6, trace_dir="traces/demo")
+
+with FailsafeGuard(stop_key=config.stop_key) as guard:
+    controller = InputController(stop_event=guard.stop_event)
+    ocr = LocalOCR()
+    vlm = VLMClient()
+    agent = AutomationAgent(controller=controller, ocr=ocr, vlm=vlm, config=config)
+
+    # 方式一：本地快路径
+    agent.click_text("文件")
+
+    # 方式二：自然语言多步执行
+    history = agent.run_task("打开文件菜单并查看选项")
+    print(history)
+```
+
+---
+
+## 可视化调试（Trace）与安全机制
+
+### 1. `traces/` 调试产物说明
+
+开启 `--trace-dir traces/xxx` 后，每一步会生成：
+- **`step_XX.png`**：带 Set-of-Mark 颜色框与动作落点的调试图：
+  - **绿色框**：Windows UI Automation (UIA) 识别到的控件
+  - **橙黄色框**：RapidOCR 识别到的文本区域
+  - **紫红色框**：OpenCV 模板匹配命中的区域
+  - **红色十字准星**：实际（或预演）点击的落点坐标
+- **`trace.jsonl`**：逐步结构化记录，包含 `step`、`decision`、`log`、`click_local`、`frame_diff` 与 `timings_ms`（`capture_ms` / `uia_ms` / `ocr_ms` / `vlm_ms`）。
+
+### 2. 安全防线
+
+- **按下 `F12`**：后台 `FailsafeGuard` 全局钩子会立刻将中止事件置位并抛出 `EmergencyStopError` 停止后续所有输入动作。
+- **鼠标甩向左上角 `(0, 0)`**：触发 PyAutoGUI 内置 Failsafe 立即中止。
+- **`--dry-run` 模式**：完整跑通截屏、UIA/OCR、VLM 推理与 Trace 绘图，但不发送任何鼠标或键盘事件。
+- **防卡死退出**：连续 `max_stuck_steps`（默认 `3` 步）执行后界面帧差均低于 `diff_threshold`（`0.005`）时自动以 `STUCK` 状态中止，避免死循环。
+
+---
+
+## 项目结构
+
+```text
+pc-control/
+├── pc_control/
+│   ├── __init__.py       # 包版本信息
+│   ├── agent.py          # Observe-Think-Act-Verify 主循环与 CLI 入口
+│   ├── controller.py     # Win32 SendInput / PyAutoGUI 输入控制、剪贴板恢复、F12 急停
+│   ├── screen.py         # DPI 感知、多屏/DWM 窗口截图、窗口优先级排序、帧差计算
+│   ├── uia.py            # Windows UI Automation 限时广度遍历与 Value 读取
+│   └── vision.py         # RapidOCR 封装、OpenCV 模板匹配、UIA/OCR 融合、SoM 绘图与 VLM 客户端
+├── tests/
+│   └── test_pc_control.py  # 全部离线单元测试（已 Mock 桌面与网络副作用）
+├── .env.example          # VLM 环境变量模板
+├── .gitignore
+├── LICENSE               # MIT License
+├── pyproject.toml        # 打包配置与 `pc-control` CLI 入口
+├── requirements.txt      # 运行与测试依赖清单
+└── README.md             # 项目说明文档
+```
+
+### 运行单元测试
+
+```powershell
+python -m pytest -v
+```
+测试套件对桌面操作、剪贴板、Win32 `SendInput` 调用与 OpenAI 请求均已做 Mock，不会在测试期间真正移动鼠标或发送真实 API 请求。
+
+---
+
+## 常见问题（FAQ）
+
+1. **为什么点击高分屏应用时偶尔会偏差？**  
+   直接通过 `pc-control` 或 `python -m pc_control.agent` 启动时会自动调用 `enable_dpi_awareness()`。若你在自己的脚本中直接调用 `screen.py` / `controller.py`，请在导入截屏和执行点击前先调用 `enable_dpi_awareness()`。
+2. **如何控制以管理员权限运行的窗口（如任务管理器、某些安装程序）？**  
+   受 Windows UIPI（用户界面特权隔离）限制，普通权限终端无法向管理员权限窗口注入 `SendInput`。需要以“管理员身份运行”打开 PowerShell 后再执行命令。
+3. **为什么某些桌面客户端（如带悬浮挂件的应用）用 `--window` 会找不到按钮？**  
+   内置 `rank_windows()` 已自动过滤宽高 `< 50px` 的辅助窄条并按精确标题排序；若仍被遮挡，可先用 `pc-control list-windows` 确认精确窗口标题，对自绘界面（游戏、模拟器、Electron 自定义渲染区）加上 `--no-uia` 或 `--force-ocr`。
+4. **想支持在非 Windows 系统运行吗？**  
+   本仓库专注于 **Windows** 桌面原生控制（依赖 Win32 `SendInput`、`DwmGetWindowAttribute` 与 `uiautomation`），因此只能在 Windows 下执行真实桌面控制（跨平台模块仅限于纯算法/图片处理函数）。
