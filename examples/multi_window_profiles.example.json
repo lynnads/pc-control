@@ -1,0 +1,78 @@
+{
+  "meta": {
+    "name": "generic-leader-follower-demo",
+    "description": "通用多窗口（1 主控 LEADER + 多执行端 FOLLOWER）合规示例配置。仅用于软件多开自动化测试与本地沙盒实验。",
+    "starvation_seconds": 3.0,
+    "cycle_interval": 0.2
+  },
+  "windows": [
+    {
+      "window_id": "leader-main",
+      "hwnd": null,
+      "title_pattern": "主控台",
+      "role_type": "LEADER",
+      "mode": "HYBRID",
+      "vlm_fallback_timeout_sec": 8.0,
+      "custom_prompt": "在主控窗口中推进任务队列：确认待发指令并触发下发。",
+      "default_hotkey": ["enter"],
+      "local_rules": [
+        {
+          "if_text": "下发",
+          "action": "click",
+          "clicks": 1,
+          "priority": 1
+        },
+        {
+          "if_hsv": {
+            "lower": [0, 120, 120],
+            "upper": [10, 255, 255],
+            "min_ratio": 0.30,
+            "roi": [0.0, 0.9, 1.0, 1.0]
+          },
+          "action": "hotkey",
+          "hotkey": ["ctrl", "enter"],
+          "priority": 0
+        }
+      ],
+      "verify_keywords": ["安全验证", "滑块验证", "请点击图中", "人机验证", "CAPTCHA"]
+    },
+    {
+      "window_id": "follower-1",
+      "hwnd": null,
+      "title_pattern": "执行端A",
+      "role_type": "FOLLOWER",
+      "mode": "HYBRID",
+      "vlm_fallback_timeout_sec": 8.0,
+      "custom_prompt": "在执行端A窗口中确认已收到的指令并返回处理结果。",
+      "default_hotkey": ["enter"],
+      "local_rules": [
+        {
+          "if_text": "确认",
+          "action": "click",
+          "clicks": 1,
+          "priority": 2
+        }
+      ],
+      "verify_keywords": ["安全验证", "滑块验证", "请点击图中", "人机验证", "CAPTCHA"]
+    },
+    {
+      "window_id": "follower-2",
+      "hwnd": null,
+      "title_pattern": "执行端B",
+      "role_type": "FOLLOWER",
+      "mode": "FAST_LOCAL",
+      "vlm_fallback_timeout_sec": 8.0,
+      "custom_prompt": "在执行端B窗口中确认已收到的指令并返回处理结果。",
+      "default_hotkey": ["enter"],
+      "local_rules": [
+        {
+          "if_text": "确认",
+          "action": "click",
+          "clicks": 1,
+          "priority": 2
+        }
+      ],
+      "verify_keywords": ["安全验证", "滑块验证", "请点击图中", "人机验证", "CAPTCHA"]
+    }
+  ]
+}

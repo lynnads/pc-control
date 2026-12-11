@@ -178,6 +178,44 @@ pc-control run "双击打开 pc_control 文件夹" --window "文件资源管理�
 [Step 2] DONE: 文件夹 pc_control 已成功双击打开。 (uia=427ms ocr=0ms vlm=1805ms)
 ```
 
+### 6. 智能动作录制（`record`）
+人工在软件上操作一遍，后台自动以 **UIA 控件 -> 局部 RapidOCR -> 自动抠图（48x48 图标模板）** 三级策略解析语义落点，并聚合双击、输入文本（含输入法中文差值）与快捷键，导出为可编辑的 YAML 剧本：
+
+```powershell
+# 开始录制，按 F9 暂停/继续，按 F12 停止并导出 YAML（可选 --window 限定录制目标窗口）
+pc-control record flows/my_task.yaml --window "Notepad"
+```
+
+### 7. 混合剧本回放（`play`）
+执行录制的或手写的 YAML 剧本，90% 固定步骤走本地毫秒级轮询，支持条件等待（`wait_text` / `wait_text_vanish`）、分支（`if_text` / `if_template`）、循环（`loop` + `until_*`）、`${var}` 变量，以及 VLM 三层协同（`vlm_task`、`vlm_extract`、`on_fail: vlm_fallback`）：
+
+```powershell
+# 预演示例剧本（不发送真实键鼠事件）
+pc-control play examples/hybrid_playbook_demo.yaml --dry-run --trace-dir traces/demo
+
+# 覆盖变量或从第 3 步断点续跑，并开启全局 VLM 失败兜底
+pc-control play flows/my_task.yaml --var greeting="早安" --from-step 3 --vlm-fallback
+```
+
+参考示例文件：[examples/hybrid_playbook_demo.yaml](examples/hybrid_playbook_demo.yaml)。
+
+### 8. 一键交互菜单脚本（`run-flow.bat` / `run-flow.ps1`）
+项目根目录提供开箱即用的交互式剧本工作台，自动绑定 `.venv` 环境、默认启用 `--monitor 0` 全桌面双屏录制与 `F10` 结束录制，并兼容 UTF-8 BOM 防乱码：
+
+- **双击打开菜单**：直接双击 [run-flow.bat](run-flow.bat) 即可进入交互菜单（支持录制、带行号查看 YAML、单次回放、录制后查看确认再回放一条龙、循环回放 N 次、Dry-run 预演排错、记事本编辑、切换/新建 `flows/*.yaml`）。
+- **命令行快捷直达**：
+  ```powershell
+  # 查看 flows/my_task.yaml 内容（UTF-8 无乱码带行号）
+  .\run-flow.ps1 -Action Show
+
+  # 单次回放或循环回放 5 次（间隔 3 秒）
+  .\run-flow.ps1 my_task -Action Play
+  .\run-flow.ps1 my_task -Action Loop -Repeat 5 -Interval 3
+
+  # 录制 -> 查看 -> 确认后回放一条龙
+  .\run-flow.ps1 my_task -Action OneShot
+  ```
+
 ---
 
 ## Python API 示例
@@ -264,6 +302,8 @@ pc-control/
 ├── LICENSE               # MIT License
 ├── pyproject.toml        # 打包配置与 `pc-control` CLI 入口
 ├── requirements.txt      # 运行与测试依赖清单
+├── run-flow.bat          # 一键交互式剧本工作台启动器（双击运行）
+├── run-flow.ps1          # 剧本录制 / 查看 / 回放 / 循环 / Dry-run 交互脚本
 └── README.md             # 项目说明文档
 ```
 

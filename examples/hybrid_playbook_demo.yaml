@@ -1,0 +1,53 @@
+name: "hybrid_playbook_demo"
+# 默认目标窗口可按需修改或通过 `--window` 覆盖；不指定时截取当前主显示器
+default_timeout: 2.0
+step_delay: 0.3
+vlm_fallback: false
+
+vars:
+  greeting: "Hello pc-control!"
+  rounds: 2
+
+steps:
+  - name: "条件分支示例：如果存在确定按钮则点击，否则跳过"
+    action: if_text
+    query: "__demo_nonexistent_popup__"
+    timeout: 0.2
+    then:
+      - action: click_text
+        query: "__demo_nonexistent_popup__"
+    else:
+      - action: wait
+        seconds: 0.2
+
+  # 支持在 loop 子步骤或 until_text 中使用 ${loop_index} 动态变量
+  - name: "循环示例：重复执行固定次数"
+    action: loop
+    repeat: "${rounds}"
+    max_iterations: 10
+    steps:
+      - action: type_text
+        text: "${greeting} #${loop_index}"
+        press_enter: true
+
+  - name: "可选缺失目标：演示 on_fail=skip 不中断流程"
+    action: click_text
+    query: "__optional_btn__"
+    timeout: 0.2
+    on_fail: skip
+
+# --- VLM 三层协同用法参考（需在 .env 配置 PC_CONTROL_API_KEY 后启用） ---
+#  - name: "1. 看图提取屏幕动态文本写入变量"
+#    action: vlm_extract
+#    prompt: "提取当前窗口中待处理的订单编号，只输出编号本身"
+#    save_as: "order_id"
+#
+#  - name: "2. 使用提取的变量进行本地精准点击"
+#    action: click_text
+#    query: "${order_id}"
+#    on_fail: vlm_fallback   # 本地超时未找到时，自动唤起 VLM 排障兜底
+#
+#  - name: "3. 局部动态界面交由 VLM 自主完成"
+#    action: vlm_task
+#    goal: "填写弹窗必填项并点击确认"
+#    max_steps: 5

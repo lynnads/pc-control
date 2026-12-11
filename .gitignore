@@ -16,6 +16,7 @@ venv/
 
 # Runtime traces & sample screenshots
 traces/
+flows/
 icon.png
 
 # IDE / OS junk
@@ -23,3 +24,9 @@ icon.png
 .idea/
 Thumbs.db
 .DS_Store
+
+# MCP 工具安装（第三方克隆 + node_modules）
+.tools/
+
+# Shrimp 运行时任务库（含其内部 git 仓库）
+.shrimp/

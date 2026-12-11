@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import sys
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dotenv import load_dotenv
 from PIL import Image
@@ -29,10 +29,15 @@ from pc_control.vision import (
     TextElement,
     VLMClient,
     annotate_som,
+    compute_phash,
     find_text_matches,
+    hamming_distance,
     match_template,
     merge_elements,
 )
+
+if TYPE_CHECKING:
+    from pc_control.skill_cache import SkillCache, SkillRecord
 
 
 @dataclass
@@ -53,6 +58,8 @@ class AgentConfig:
     max_stuck_steps: int = 3
     ocr_fallback_threshold: int = 10
     always_ocr: bool = False
+    skill_cache_path: str | None = None
+    phash_stuck_threshold: int = 4
 
 
 def _normalize_decision(decision: dict[str, Any]) -> dict[str, Any]:
@@ -134,6 +141,7 @@ class AutomationAgent:
         vlm: VLMClient | None = None,
         config: AgentConfig | None = None,
         uia: UIAutomationDetector | None = None,
+        skill_cache: Any | None = None,
     ) -> None:
         self.controller = controller
         self.ocr = ocr
@@ -145,6 +153,14 @@ class AutomationAgent:
             self.uia = UIAutomationDetector()
         else:
             self.uia = None
+        if skill_cache is not None:
+            self.skill_cache = skill_cache
+        elif self.config.skill_cache_path:
+            from pc_control.skill_cache import SkillCache
+
+            self.skill_cache = SkillCache(self.config.skill_cache_path)
+        else:
+            self.skill_cache = None
         self.last_timings: dict[str, float] = {}
         self._last_ocr_ran: bool = False
 
@@ -259,7 +275,13 @@ class AutomationAgent:
         with (out_dir / "trace.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def click_text(self, query: str, exact: bool = False, clicks: int = 1) -> bool:
+    def click_text(
+        self,
+        query: str,
+        exact: bool = False,
+        clicks: int = 1,
+        button: str = "left",
+    ) -> bool:
         """Fast local path: capture region, run UIA+OCR, and click matching text."""
         img, monitor, hwnd = self._capture(focus_window_flag=True)
         elements = self._perceive(img, monitor, hwnd)
@@ -287,7 +309,10 @@ class AutomationAgent:
         sx = monitor.left + target.center[0]
         sy = monitor.top + target.center[1]
         if not self.config.dry_run:
-            self.controller.click(sx, sy, clicks=clicks)
+            if button == "left":
+                self.controller.click(sx, sy, clicks=clicks)
+            else:
+                self.controller.click(sx, sy, button=button, clicks=clicks)
         self._save_trace(
             1,
             img,
@@ -304,6 +329,7 @@ class AutomationAgent:
         template_path: str,
         threshold: float = 0.85,
         clicks: int = 1,
+        button: str = "left",
     ) -> bool:
         """Locate an icon template via OpenCV and click its center."""
         img, monitor, _ = self._capture(focus_window_flag=True)
@@ -322,7 +348,10 @@ class AutomationAgent:
         sx = monitor.left + target.center[0]
         sy = monitor.top + target.center[1]
         if not self.config.dry_run:
-            self.controller.click(sx, sy, clicks=clicks)
+            if button == "left":
+                self.controller.click(sx, sy, clicks=clicks)
+            else:
+                self.controller.click(sx, sy, button=button, clicks=clicks)
         self._save_trace(
             1,
             img,
@@ -403,6 +432,35 @@ class AutomationAgent:
 
         return False, f"UNKNOWN action: {decision}"
 
+    def _decision_from_skill(
+        self,
+        record: SkillRecord,
+        elements: list[TextElement],
+        monitor: MonitorInfo,
+    ) -> dict[str, Any]:
+        """Rebuild an executable decision from a cached skill (anchor text preferred)."""
+        action_json = dict(record.action_json)
+        if str(action_json.get("action", "")).strip().lower() == "click_element":
+            anchor = str(action_json.get("anchor_text", "") or "").strip()
+            if anchor:
+                matches = find_text_matches(elements, anchor, exact=False)
+                if matches:
+                    resolved = dict(action_json)
+                    resolved["element_id"] = matches[0].index
+                    resolved.setdefault("button", "left")
+                    resolved.setdefault("clicks", 1)
+                    return _normalize_decision(resolved)
+            if action_json.get("nx") is not None and action_json.get("ny") is not None:
+                return {
+                    "action": "click",
+                    "nx": action_json["nx"],
+                    "ny": action_json["ny"],
+                    "button": action_json.get("button", "left"),
+                    "clicks": action_json.get("clicks", 1),
+                    "reason": "skill_cache",
+                }
+        return _normalize_decision(action_json)
+
     def run_task(self, task: str) -> list[str]:
         """Run the Observe -> Think -> Act -> Verify loop with frame-diff settle & stuck guard."""
         if self.vlm is None:
@@ -421,17 +479,36 @@ class AutomationAgent:
             elements = self._perceive(img, monitor, hwnd)
             uia_ms = self.last_timings.get("uia_ms", 0.0)
             ocr_ms = self.last_timings.get("ocr_ms", 0.0)
-            t_vlm = time.perf_counter()
-            decision = _normalize_decision(
-                self.vlm.decide_action(
-                    image=img,
-                    task=task,
-                    elements=elements,
-                    monitor=monitor,
-                    history=vlm_history,
+
+            cur_phash = compute_phash(img) if self.skill_cache is not None else 0
+            skill_hit_id: int | None = None
+            cached = None
+            if self.skill_cache is not None:
+                cached = self.skill_cache.lookup(task, cur_phash, elements)
+
+            if cached is not None:
+                skill_hit_id = cached.skill_id
+                decision = self._decision_from_skill(cached, elements, monitor)
+                vlm_ms = 0.0
+                print(
+                    f"[SkillCache HIT] skill_id={cached.skill_id} dist-hit={cached.hit_count} "
+                    f"action={decision.get('action')}",
+                    flush=True,
                 )
-            )
-            vlm_ms = (time.perf_counter() - t_vlm) * 1000.0
+            else:
+                t_vlm = time.perf_counter()
+                decision = _normalize_decision(
+                    self._call_vlm_with_reflection(
+                        task=task,
+                        img=img,
+                        elements=elements,
+                        monitor=monitor,
+                        vlm_history=vlm_history,
+                        consecutive_no_change=consecutive_no_change,
+                    )
+                )
+                vlm_ms = (time.perf_counter() - t_vlm) * 1000.0
+
             timings = {
                 "capture_ms": round(capture_ms, 1),
                 "uia_ms": round(uia_ms, 1),
@@ -475,6 +552,9 @@ class AutomationAgent:
                     )
                 else:
                     consecutive_no_change = 0
+                self._update_skill_cache(
+                    task, cur_phash, elements, decision, monitor, frame_diff, skill_hit_id
+                )
 
             self._save_trace(
                 step,
@@ -496,6 +576,124 @@ class AutomationAgent:
                 break
 
         return history
+
+    def _call_vlm_with_reflection(
+        self,
+        task: str,
+        img: Image.Image,
+        elements: list[TextElement],
+        monitor: MonitorInfo,
+        vlm_history: list[str],
+        consecutive_no_change: int,
+    ) -> dict[str, Any]:
+        """Call `vlm.decide_action`, injecting a normalised `reflection_hint` on stalls.
+
+        Regression-safe (禁令 3): `reflection_hint` is only passed as a keyword when it is a
+        non-empty string, and a `TypeError` from a legacy/mock stub that does not accept the
+        keyword is caught and retried with the hint appended to a copy of `vlm_history`.
+        The hint never contains raw physical screen pixel coordinates.
+        """
+        if self.vlm is None:
+            raise ValueError("VLMClient is required for natural-language run_task().")
+        kwargs: dict[str, Any] = {
+            "image": img,
+            "task": task,
+            "elements": elements,
+            "monitor": monitor,
+            "history": vlm_history,
+        }
+        reflection_hint: str | None = None
+        if consecutive_no_change >= 2:
+            reflection_hint = (
+                f"WARNING: the last {consecutive_no_change} consecutive actions produced NO "
+                "visual change on screen. The UI may be occluded by a popup/overlay, or the "
+                "target may have shifted. Prefer a matching click_element [id], choose an "
+                "offset target, or dismiss the overlay before retrying."
+            )
+        if reflection_hint:
+            try:
+                return self.vlm.decide_action(reflection_hint=reflection_hint, **kwargs)
+            except TypeError:
+                fallback = list(vlm_history)
+                fallback.append(f"[Reflection] {reflection_hint}")
+                kwargs["history"] = fallback
+                return self.vlm.decide_action(**kwargs)
+        return self.vlm.decide_action(**kwargs)
+
+    def _update_skill_cache(
+        self,
+        task: str,
+        cur_phash: int,
+        elements: list[TextElement],
+        decision: dict[str, Any],
+        monitor: MonitorInfo,
+        frame_diff: float,
+        skill_hit_id: int | None,
+    ) -> None:
+        """Validate the post-action screen change and hit/fail/distill the SkillCache entry."""
+        if self.skill_cache is None:
+            return
+        post_img, _, _ = self._capture(focus_window_flag=False)
+        post_phash = compute_phash(post_img)
+        changed = (
+            frame_diff >= self.config.diff_threshold
+            and hamming_distance(cur_phash, post_phash) > self.config.phash_stuck_threshold
+        )
+        if skill_hit_id is not None:
+            if changed:
+                self.skill_cache.mark_hit(skill_hit_id)
+            else:
+                self.skill_cache.mark_failure(skill_hit_id)
+        elif changed:
+            self.skill_cache.record(task, cur_phash, elements, decision, monitor)
+
+
+def _resolve_multi_run_options(
+    meta: dict[str, Any],
+    cli_cycle_interval: float | None = None,
+) -> tuple[float, float, str | None]:
+    """Resolve starvation_seconds, cycle_interval, and skill_cache_path from config/CLI."""
+    merged: dict[str, Any] = {}
+    nested = meta.get("meta")
+    if isinstance(nested, dict):
+        merged.update(nested)
+    merged.update(meta)
+
+    try:
+        starvation_seconds = float(merged.get("starvation_seconds", 3.0))
+    except (TypeError, ValueError):
+        starvation_seconds = 3.0
+
+    if cli_cycle_interval is not None:
+        cycle_interval = float(cli_cycle_interval)
+    else:
+        try:
+            cycle_interval = float(merged.get("cycle_interval", 0.2))
+        except (TypeError, ValueError):
+            cycle_interval = 0.2
+
+    raw_cache_path = merged.get("skill_cache_path")
+    skill_cache_path = str(raw_cache_path).strip() if raw_cache_path else None
+    return starvation_seconds, cycle_interval, (skill_cache_path or None)
+
+
+def _resolve_world_graph_path(
+    meta: dict[str, Any],
+    cli_world_graph: str | None = None,
+) -> str | None:
+    """Resolve the world-graph path: prefer the CLI value, else `world_graph_path` in meta.
+
+    Kept separate from `_resolve_multi_run_options` (whose 3-tuple signature is frozen).
+    """
+    if cli_world_graph:
+        return str(cli_world_graph).strip() or None
+    merged: dict[str, Any] = {}
+    nested = meta.get("meta")
+    if isinstance(nested, dict):
+        merged.update(nested)
+    merged.update(meta)
+    raw = merged.get("world_graph_path")
+    return str(raw).strip() if raw else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -554,6 +752,64 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list-windows", help="List currently visible desktop windows")
     sub.add_parser("check-vlm", help="Verify VLM API credentials and vision connectivity")
 
+    p_play = sub.add_parser("play", help="Execute a YAML/JSON hybrid automation playbook")
+    p_play.add_argument("playbook", help="Path to YAML or JSON playbook file")
+    p_play.add_argument(
+        "--var",
+        action="append",
+        default=[],
+        help="Override playbook variable as KEY=VALUE (repeatable)",
+    )
+    p_play.add_argument("--window", default=None, help="Override target window title substring")
+    p_play.add_argument("--monitor", type=int, default=1, help="Monitor index (default: 1)")
+    p_play.add_argument("--from-step", type=int, default=1, help="Start from top-level step N (default: 1)")
+    p_play.add_argument(
+        "--vlm-fallback",
+        action="store_true",
+        help="Enable VLM recovery fallback when local steps time out",
+    )
+    p_play.add_argument("--no-uia", action="store_true", help="Disable Windows UI Automation")
+    p_play.add_argument("--force-ocr", action="store_true", help="Always run OCR alongside UIA")
+    p_play.add_argument("--trace-dir", default=None, help="Directory to save debug screenshots")
+    p_play.add_argument("--dry-run", action="store_true", help="Run perception without real clicks/keys")
+
+    p_rec = sub.add_parser("record", help="Record mouse/keyboard actions into a YAML playbook")
+    p_rec.add_argument("output", help="Output YAML playbook file path")
+    p_rec.add_argument("--window", default=None, help="Only record clicks inside matching window title")
+    p_rec.add_argument("--monitor", type=int, default=1, help="Monitor index for snapshots (default: 1)")
+    p_rec.add_argument("--pause-key", default="f9", help="Hotkey to pause/resume recording (default: f9)")
+    p_rec.add_argument("--stop-key", default="f12", help="Hotkey to stop and save YAML (default: f12)")
+    p_rec.add_argument("--crop-size", type=int, default=48, help="Template crop size in pixels (default: 48)")
+    p_rec.add_argument("--no-uia", action="store_true", help="Disable UIA during click resolution")
+    p_rec.add_argument("--no-ocr", action="store_true", help="Disable local OCR during click resolution")
+    p_rec.add_argument(
+        "--ignore-window",
+        action="append",
+        default=None,
+        metavar="TITLE",
+        help="Drop clicks landing on windows whose title contains TITLE (repeatable)",
+    )
+
+    p_multi = sub.add_parser(
+        "run-multi",
+        help="Run the multi-window concurrent orchestration engine from a config file",
+    )
+    p_multi.add_argument("config_file", help="Path to the multi-window JSON/YAML profile config")
+    p_multi.add_argument("--max-cycles", type=int, default=None, help="Maximum scan cycles (default: unlimited)")
+    p_multi.add_argument(
+        "--cycle-interval",
+        type=float,
+        default=None,
+        help="Seconds between cycles (default: config cycle_interval or 0.2)",
+    )
+    p_multi.add_argument("--trace-dir", default=None, help="Directory to save debug screenshots")
+    p_multi.add_argument(
+        "--world-graph",
+        default=None,
+        help="Path to a world topology graph JSON/YAML (overrides config world_graph_path)",
+    )
+    p_multi.add_argument("--dry-run", action="store_true", help="Perceive and plan without real clicks/keys")
+
     args = parser.parse_args(argv)
     if args.command == "list-windows":
         windows = find_windows()
@@ -582,6 +838,68 @@ def main(argv: list[str] | None = None) -> int:
             print(f"VLM check failed: {exc}", file=sys.stderr)
             return 1
 
+    if args.command == "record":
+        from pc_control.recorder import ActionRecorder
+
+        recorder = ActionRecorder(
+            output_path=args.output,
+            window_title=args.window,
+            monitor_index=args.monitor,
+            pause_key=args.pause_key,
+            stop_key=args.stop_key,
+            crop_size=args.crop_size,
+            use_uia=not args.no_uia,
+            use_ocr=not args.no_ocr,
+            ignore_window_titles=args.ignore_window,
+        )
+        recorder.record()
+        return 0
+
+    if args.command == "run-multi":
+        from pc_control.multi_window import MultiWindowEngine, load_multi_window_config
+        from pc_control.navigation import TopologyGraph
+        from pc_control.skill_cache import SkillCache
+
+        meta, profiles = load_multi_window_config(args.config_file)
+        starvation_seconds, cycle_interval, cache_path = _resolve_multi_run_options(
+            meta, args.cycle_interval
+        )
+        world_graph = None
+        graph_path = _resolve_world_graph_path(meta, args.world_graph)
+        if graph_path:
+            try:
+                world_graph = TopologyGraph.from_file(graph_path)
+            except Exception as exc:  # noqa: BLE001 - a bad graph must not abort the run
+                print(f"World graph load failed ({graph_path}): {exc}", file=sys.stderr)
+                world_graph = None
+        skill_cache = SkillCache(cache_path) if cache_path else None
+        with FailsafeGuard(stop_key="f12") as guard:
+            controller = InputController(stop_event=guard.stop_event)
+            try:
+                vlm = VLMClient()
+            except ValueError:
+                vlm = None
+            engine = MultiWindowEngine(
+                profiles=profiles,
+                controller=controller,
+                ocr=LocalOCR(),
+                vlm=vlm,
+                dry_run=args.dry_run,
+                trace_dir=args.trace_dir,
+                max_cycles=args.max_cycles,
+                cycle_interval=cycle_interval,
+                skill_cache=skill_cache,
+                starvation_seconds=starvation_seconds,
+                world_graph=world_graph,
+            )
+            try:
+                engine.run(stop_event=guard.stop_event)
+            finally:
+                engine.scheduler.shutdown()
+                if skill_cache is not None:
+                    skill_cache.close()
+        return 0
+
     config = AgentConfig(
         monitor_index=args.monitor,
         dry_run=args.dry_run,
@@ -595,6 +913,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with FailsafeGuard(stop_key=config.stop_key) as guard:
             controller = InputController(stop_event=guard.stop_event)
+            if args.command == "play":
+                from pc_control.playbook import PlaybookError, PlaybookRunner, parse_cli_vars
+
+                cli_vars = parse_cli_vars(args.var)
+                runner = PlaybookRunner(
+                    controller=controller,
+                    ocr=ocr,
+                    config=config,
+                    default_vlm_fallback=args.vlm_fallback,
+                )
+                runner.run(args.playbook, cli_vars=cli_vars, start_step=args.from_step)
+                return 0
+
             if args.command == "click-text":
                 agent = AutomationAgent(controller=controller, ocr=ocr, config=config)
                 ok = agent.click_text(args.query, exact=args.exact, clicks=args.clicks)
@@ -621,6 +952,11 @@ def main(argv: list[str] | None = None) -> int:
     except (EmergencyStopError, LookupError) as exc:
         print(f"Stopped: {exc}", file=sys.stderr)
         return 130
+    except RuntimeError as exc:
+        if exc.__class__.__name__ == "PlaybookError":
+            print(f"Playbook error: {exc}", file=sys.stderr)
+            return 2
+        raise
 
 
 if __name__ == "__main__":
