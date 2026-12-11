@@ -22,6 +22,7 @@ icon.png
 # IDE / OS junk
 .vscode/
 .idea/
+.trae/
 Thumbs.db
 .DS_Store
 
