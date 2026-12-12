@@ -827,6 +827,57 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_multi.add_argument("--dry-run", action="store_true", help="Perceive and plan without real clicks/keys")
 
+    p_skills = sub.add_parser("skills", help="Inspect, prune, or export distilled skills from a cache")
+    skills_sub = p_skills.add_subparsers(dest="skills_command", required=True)
+
+    p_skills_inspect = skills_sub.add_parser("inspect", help="Show skill cache statistics and entries")
+    p_skills_inspect.add_argument("--cache", required=True, help="Path to the skill cache SQLite DB")
+    p_skills_inspect.add_argument("--task", default=None, help="Only show skills for this task description")
+    p_skills_inspect.add_argument("--role", default=None, help="Only show skills for this window role")
+    p_skills_inspect.add_argument(
+        "--include-evicted",
+        action="store_true",
+        help="Include skills that have been evicted by repeated failures",
+    )
+    p_skills_inspect.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_skills_prune = skills_sub.add_parser("prune", help="Delete skills evicted by repeated failures")
+    p_skills_prune.add_argument("--cache", required=True, help="Path to the skill cache SQLite DB")
+    p_skills_prune.add_argument(
+        "--min-fail-count",
+        type=int,
+        default=None,
+        help="Only prune skills whose fail_count >= this value (default: built-in threshold)",
+    )
+    p_skills_prune.add_argument("--dry-run", action="store_true", help="Preview deletions without removing rows")
+    p_skills_prune.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    p_skills_export = skills_sub.add_parser("export", help="Export a task's skills as a YAML playbook")
+    p_skills_export.add_argument("--cache", required=True, help="Path to the skill cache SQLite DB")
+    p_skills_export.add_argument("task", help="Task description whose skills should be exported")
+    p_skills_export.add_argument("output", help="Output YAML playbook path")
+    p_skills_export.add_argument("--role", default=None, help="Only export skills for this window role")
+    p_skills_export.add_argument("--min-hits", type=int, default=1, help="Minimum hit_count to export (default: 1)")
+    p_skills_export.add_argument("--window", default=None, help="Window title to embed as the playbook target")
+
+    p_calibrate = sub.add_parser(
+        "calibrate",
+        help="Launch the interactive ROI / HSV / template calibration UI",
+    )
+    p_calibrate.add_argument("--image", default=None, help="Path to an offline image to calibrate")
+    p_calibrate.add_argument("--window", default=None, help="Capture a live window by title substring")
+    p_calibrate.add_argument(
+        "--monitor",
+        type=int,
+        default=1,
+        help="Monitor index to capture when no image/window is given (default: 1)",
+    )
+    p_calibrate.add_argument(
+        "--output-dir",
+        default="assets",
+        help="Directory for saved template crops (default: assets)",
+    )
+
     args = parser.parse_args(argv)
     if args.command == "list-windows":
         windows = find_windows()
@@ -920,6 +971,110 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             if skill_cache is not None:
                 skill_cache.close()
+        return 0
+
+    if args.command == "skills":
+        from pc_control.skill_cache import SkillCache
+
+        cache_path = Path(args.cache)
+        if not cache_path.exists():
+            print(f"Skill cache not found: {cache_path}", file=sys.stderr)
+            return 2
+
+        if args.skills_command == "inspect":
+            with SkillCache(cache_path) as cache:
+                records = cache.list_skills(
+                    task=args.task,
+                    window_role=args.role,
+                    include_evicted=args.include_evicted,
+                )
+                stats = cache.stats()
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "stats": stats,
+                            "skills": [
+                                {
+                                    "skill_id": r.skill_id,
+                                    "task": r.task_signature,
+                                    "window_role": r.window_role,
+                                    "action": str(r.action_json.get("action", "")),
+                                    "hit_count": r.hit_count,
+                                    "fail_count": r.fail_count,
+                                }
+                                for r in records
+                            ],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(
+                    f"total={stats['total']} active={stats['active']} "
+                    f"evicted={stats['evicted']} hits={stats['total_hits']} "
+                    f"failures={stats['total_failures']}"
+                )
+                for record in records:
+                    print(
+                        f"  [{record.skill_id}] {record.task_signature} "
+                        f"({record.window_role}) {record.action_json.get('action')} "
+                        f"hits={record.hit_count} fails={record.fail_count}"
+                    )
+            return 0
+
+        if args.skills_command == "prune":
+            prune_kwargs: dict[str, Any] = {"dry_run": args.dry_run}
+            if args.min_fail_count is not None:
+                prune_kwargs["min_fail_count"] = args.min_fail_count
+            with SkillCache(cache_path) as cache:
+                removed = cache.prune(**prune_kwargs)
+            if args.json:
+                print(json.dumps({"dry_run": bool(args.dry_run), "removed": removed}))
+            else:
+                verb = "Would remove" if args.dry_run else "Removed"
+                suffix = f": {removed}" if removed else ""
+                print(f"{verb} {len(removed)} evicted skill(s){suffix}")
+            return 0
+
+        if args.skills_command == "export":
+            try:
+                with SkillCache(cache_path) as cache:
+                    out_path, steps = cache.export_to_playbook(
+                        args.task,
+                        args.output,
+                        window_role=args.role,
+                        min_hits=args.min_hits,
+                        window_title=args.window,
+                    )
+            except ValueError as exc:
+                print(f"Skill export error: {exc}", file=sys.stderr)
+                return 2
+            print(f"Exported {len(steps)} step(s) to {out_path}")
+            return 0
+
+        print(f"Unknown skills subcommand: {args.skills_command}", file=sys.stderr)
+        return 2
+
+    if args.command == "calibrate":
+        from pc_control.calibrator import launch_calibrator, validate_calibrator_args
+
+        try:
+            validate_calibrator_args(
+                image_path=args.image,
+                window_title=args.window,
+                monitor_index=args.monitor,
+            )
+        except (FileNotFoundError, ValueError, TypeError) as exc:
+            print(f"Calibrate error: {exc}", file=sys.stderr)
+            return 2
+
+        launch_calibrator(
+            image_path=args.image,
+            window_title=args.window,
+            monitor_index=args.monitor,
+            output_dir=args.output_dir,
+        )
         return 0
 
     config = AgentConfig(

@@ -13,6 +13,8 @@ import sqlite3
 import threading
 from typing import Any
 
+import yaml
+
 from pc_control.vision import TextElement, hamming_distance
 
 # Actions that must never be cached (pure waiting / terminal states).
@@ -68,6 +70,67 @@ def _normalize_decision_coords(action_json: dict[str, Any], monitor: Any, elemen
     cx, cy = element.center
     action_json["nx"] = int(max(0, min(1000, round(cx / max(1, width - 1) * 1000))))
     action_json["ny"] = int(max(0, min(1000, round(cy / max(1, height - 1) * 1000))))
+
+
+def _ratio_from_nx_ny(nx: Any, ny: Any) -> list[float] | None:
+    """Convert a VLM normalized (nx, ny) in 0..1000 into a [0.0, 1.0] ratio pair."""
+    try:
+        rx = max(0.0, min(1.0, float(nx) / 1000.0))
+        ry = max(0.0, min(1.0, float(ny) / 1000.0))
+    except (TypeError, ValueError):
+        return None
+    return [rx, ry]
+
+
+def _skill_action_to_playbook_step(record: SkillRecord) -> dict[str, Any] | None:
+    """Convert a cached skill's action into a PlaybookRunner step, or None when unsupported."""
+    action_json = record.action_json
+    action = str(action_json.get("action", "")).strip().lower()
+
+    if action == "click_element":
+        anchor = str(action_json.get("anchor_text", "")).strip()
+        ratio = _ratio_from_nx_ny(action_json.get("nx"), action_json.get("ny"))
+        if anchor:
+            step: dict[str, Any] = {"action": "click_text", "query": anchor}
+            if ratio is not None:
+                step["fallback_ratio"] = ratio
+                step["use_fallback_ratio"] = True
+            return step
+        if ratio is not None:
+            return {"action": "click_ratio", "ratio": ratio}
+        return None
+
+    if action == "click":
+        ratio = _ratio_from_nx_ny(action_json.get("nx"), action_json.get("ny"))
+        return {"action": "click_ratio", "ratio": ratio} if ratio is not None else None
+
+    if action == "drag":
+        start = _ratio_from_nx_ny(action_json.get("start_nx"), action_json.get("start_ny"))
+        end = _ratio_from_nx_ny(action_json.get("end_nx"), action_json.get("end_ny"))
+        if start is not None and end is not None:
+            return {"action": "drag_ratio", "start_ratio": start, "end_ratio": end}
+        return None
+
+    if action == "type_text":
+        step = {"action": "type_text", "text": str(action_json.get("text", ""))}
+        if bool(action_json.get("press_enter", False)):
+            step["press_enter"] = True
+        return step
+
+    if action == "hotkey":
+        keys = [str(k) for k in action_json.get("keys", [])]
+        if keys:
+            return {"action": "hotkey", "keys": keys}
+        return None
+
+    if action == "scroll":
+        step = {"action": "scroll", "amount": int(action_json.get("amount", -300))}
+        ratio = _ratio_from_nx_ny(action_json.get("nx"), action_json.get("ny"))
+        if ratio is not None:
+            step["ratio"] = ratio
+        return step
+
+    return None
 
 
 class SkillCache:
@@ -267,3 +330,124 @@ class SkillCache:
                 (int(skill_id),),
             )
             self._conn.commit()
+
+    def list_skills(
+        self,
+        task: str | None = None,
+        window_role: str | None = None,
+        include_evicted: bool = False,
+    ) -> list[SkillRecord]:
+        """Return cached skills, optionally filtered by task/window role and eviction state."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if task is not None:
+            clauses.append("task_signature = ?")
+            params.append(_normalize_task(task))
+        if window_role is not None:
+            clauses.append("window_role = ?")
+            params.append(str(window_role))
+        if not include_evicted:
+            clauses.append("fail_count < ?")
+            params.append(_FAILURE_EVICTION_THRESHOLD)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT skill_id, task_signature, window_role, phash, anchor_texts,
+                       action_json, hit_count, fail_count
+                FROM skills
+                """
+                + where
+                + " ORDER BY skill_id",
+                tuple(params),
+            ).fetchall()
+        return [self._row_to_record(row) for row in rows]
+
+    def stats(self) -> dict[str, Any]:
+        """Return aggregate cache metrics (active vs evicted rows, hits, failures, per task)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT task_signature, fail_count, hit_count FROM skills"
+            ).fetchall()
+
+        total = len(rows)
+        evicted = sum(1 for _, fails, _ in rows if int(fails) >= _FAILURE_EVICTION_THRESHOLD)
+        per_task: dict[str, int] = {}
+        for signature, _, _ in rows:
+            key = str(signature)
+            per_task[key] = per_task.get(key, 0) + 1
+        return {
+            "total": total,
+            "active": total - evicted,
+            "evicted": evicted,
+            "total_hits": sum(int(hits) for _, _, hits in rows),
+            "total_failures": sum(int(fails) for _, fails, _ in rows),
+            "tasks": per_task,
+        }
+
+    def prune(
+        self,
+        min_fail_count: int = _FAILURE_EVICTION_THRESHOLD,
+        dry_run: bool = False,
+    ) -> list[int]:
+        """Delete (or preview when `dry_run`) skills whose fail_count >= `min_fail_count`."""
+        threshold = max(1, int(min_fail_count))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT skill_id FROM skills WHERE fail_count >= ? ORDER BY skill_id",
+                (threshold,),
+            ).fetchall()
+            ids = [int(row[0]) for row in rows]
+            if ids and not dry_run:
+                placeholders = ", ".join("?" for _ in ids)
+                self._conn.execute(
+                    f"DELETE FROM skills WHERE skill_id IN ({placeholders})",
+                    tuple(ids),
+                )
+                self._conn.commit()
+        return ids
+
+    def export_to_playbook(
+        self,
+        task: str,
+        output_path: str | Path,
+        window_role: str | None = None,
+        min_hits: int = 1,
+        window_title: str | None = None,
+    ) -> tuple[Path, list[dict[str, Any]]]:
+        """Export non-evicted skills for `task` as a standard playbook YAML file.
+
+        Returns `(output_path, steps)`. Raises `ValueError` when no supported step qualifies.
+        """
+        records = self.list_skills(task=task, window_role=window_role, include_evicted=False)
+        steps: list[dict[str, Any]] = []
+        for record in records:
+            if int(record.hit_count) < int(min_hits):
+                continue
+            step = _skill_action_to_playbook_step(record)
+            if step is not None:
+                steps.append(step)
+
+        if not steps:
+            raise ValueError(
+                f"No exportable skills for task {task!r} "
+                f"(window_role={window_role!r}, min_hits={min_hits})."
+            )
+
+        out = Path(output_path)
+        if out.parent and str(out.parent) not in {"", "."}:
+            out.parent.mkdir(parents=True, exist_ok=True)
+
+        doc: dict[str, Any] = {"name": out.stem}
+        if window_title:
+            doc["window"] = str(window_title)
+        doc["default_timeout"] = 3.0
+        doc["step_delay"] = 0.4
+        doc["vlm_fallback"] = False
+        doc["steps"] = steps
+        out.write_text(
+            yaml.safe_dump(doc, allow_unicode=True, sort_keys=False),
+            encoding="utf-8-sig",
+        )
+        return out, steps

@@ -216,6 +216,40 @@ pc-control play flows/my_task.yaml --var greeting="早安" --from-step 3 --vlm-f
   .\run-flow.ps1 my_task -Action OneShot
   ```
 
+### 9. 经验技能库管理（`skills`）
+
+将 `SkillCache`（经验蒸馏缓存）中的「状态锚点 -> 归一化动作」技能查询、清理，并导出为可直接回放的 YAML 剧本：
+
+```powershell
+# 查看统计（total/active/evicted/hits/failures）与技能明细
+pc-control skills inspect --cache skills.db
+
+# 只看某个任务，并输出 JSON 供脚本消费
+pc-control skills inspect --cache skills.db --task "Login Flow" --json
+
+# 先预演清理（不删除），确认后再真正删除被反复失败淘汰的技能
+pc-control skills prune --cache skills.db --dry-run --json
+pc-control skills prune --cache skills.db
+
+# 将某任务的高频技能导出为标准 YAML 剧本（可直接被 play 回放）
+pc-control skills export --cache skills.db "Login Flow" flows/login.yaml --window "登录窗口"
+```
+
+> 缓存文件不存在或该任务没有可导出技能时，命令会向 `stderr` 打印清晰错误信息并返回退出码 `2`。
+
+### 10. 可视化标定工具（`calibrate`）
+
+零重依赖（仅标准库 `tkinter`）的 ROI / HSV / 模板切图标定工具：在画布上拖拽框选一块区域后，实时给出归一化 ROI、推荐 HSV 上下界，以及可直接粘贴进多窗配置或剧本的 YAML 片段；并支持一键「复制 YAML」、「保存模板切图」（低纹理时提示）与「重新截图」。
+
+```powershell
+# 直接从本地图片标定
+pc-control calibrate --image examples/screenshot.png
+
+# 从实时窗口 / 指定显示器截图标定
+pc-control calibrate --window "Notepad"
+pc-control calibrate --monitor 2 --output-dir assets
+```
+
 ---
 
 ## 梦幻西游五开一键启动（`start_wukai.cmd`）
@@ -348,11 +382,13 @@ pc-control/
 │   ├── multi_window.py   # 多窗并发编排内核（防饥饿的全局优先级 I/O 调度）
 │   ├── playbook.py       # YAML/JSON 混合剧本引擎（快路径、条件等待、流程控制、VLM 协同）
 │   ├── recorder.py       # 智能动作录制（UIA -> 局部 OCR -> 自动截图模板回退）
-│   └── skill_cache.py    # 经验蒸馏缓存（状态锚点 -> 归一化动作，sqlite3 持久化）
+│   ├── skill_cache.py    # 经验蒸馏缓存（状态锚点 -> 归一化动作，sqlite3 持久化 + YAML 剧本导出）
+│   └── calibrator.py     # 可视化标定工具（ROI/HSV/模板切图纯算法 + 延迟导入的 Tkinter UI）
 ├── tests/                # 仅存放离线 pytest 单元测试
 │   ├── test_pc_control.py            # 核心离线单元测试（已 Mock 桌面与网络副作用）
 │   ├── test_phase1_mvp.py            # Phase 1 剧本录制回放测试
 │   ├── test_phase2_navigation_fsm.py # Phase 2 导航 / 状态机测试
+│   ├── test_phase3a.py               # Phase 3A 技能库管理 / 标定工具 / CLI 子命令测试
 │   └── test_playbook_recorder.py     # 剧本引擎与录制器测试
 ├── scripts/              # 实战脚本（不参与 pytest 收集）
 │   ├── layout_real.py                # 梦幻五开：启动 + 3x2 摆位 + 推进登录页
