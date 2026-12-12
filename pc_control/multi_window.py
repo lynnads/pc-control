@@ -846,12 +846,18 @@ class WindowContext:
             return "PAUSED_PEER_OFFLINE"
 
         # LEADER recovery: all peers are back online -> leave PAUSED_PEER_OFFLINE and
-        # restore the micro-FSM so it no longer lingers in the paused state.
+        # restore the micro-FSM so it no longer lingers in the paused state. `self.state`
+        # was just reset to ONLINE above, so the entry state (`prev_state`) is consulted as
+        # well: that keeps recovery working even when a cross-window event rewrote
+        # `fsm.state` in the meantime (BUG-14a).
         if (
             self.profile.role_type == "LEADER"
             and self.profile.pause_on_peer_offline
             and not self._offline_peers
-            and self.fsm.state == MicroFSM.PAUSED_PEER_OFFLINE
+            and (
+                prev_state == WindowState.PAUSED_PEER_OFFLINE
+                or self.fsm.state == MicroFSM.PAUSED_PEER_OFFLINE
+            )
         ):
             self.state = WindowState.ONLINE
             self.fsm.transition(
@@ -1081,7 +1087,15 @@ class WindowContext:
         if "hotkey" in rule:
             return {"kind": "hotkey", "keys": [str(k) for k in rule["hotkey"]]}
         if "if_text" in rule:
-            matches = find_text_matches(elements, str(rule["if_text"]))
+            # Honour the rule's `roi` so a same-named button on the main screen cannot be
+            # picked over the intended popup target (BUG-10).
+            roi = rule.get("roi")
+            candidates = elements
+            if roi:
+                candidates = [
+                    el for el in elements if self._center_in_roi(el.center, roi, image.size)
+                ]
+            matches = find_text_matches(candidates, str(rule["if_text"]))
             if matches:
                 return self._click_action(matches[0], rule)
         if "if_template" in rule:

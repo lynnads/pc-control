@@ -10,8 +10,9 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 from PIL import Image, ImageDraw
 import pytest
@@ -890,3 +891,173 @@ def test_leader_recovers_fsm_after_all_peers_back_online() -> None:
         assert leader.fsm.state == MicroFSM.NAVIGATING
     finally:
         scheduler.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# 15. Popup-interrupt ROI filtering (BUG-10) + LEADER recovery hardening (BUG-14a)
+# --------------------------------------------------------------------------- #
+def test_interrupt_popup_rule_honours_roi_when_same_text_appears_twice() -> None:
+    """BUG-10: `_rule_action_for()` must filter candidates by the rule's `roi`.
+
+    Without the filter the smaller out-of-ROI element wins the `find_text_matches` ranking
+    (smaller area first) and the popup click lands on the main screen instead.
+    """
+    scheduler = PriorityIOScheduler(starvation_seconds=60.0)
+    bus = EventBus()
+    guard = ExceptionGuard(bus=bus, scheduler=scheduler)
+    controller = MagicMock()
+    ctx = WindowContext(
+        profile=WindowProfile(
+            "popup-win",
+            hwnd=31,
+            role_type="FOLLOWER",
+            mode="FAST_LOCAL",
+            interrupt_rules=[
+                {
+                    "if_text": "开始",
+                    "action": "click",
+                    "clicks": 1,
+                    "roi": [0.5, 0.5, 1.0, 1.0],  # pixels: x in [200, 400], y in [150, 300]
+                }
+            ],
+        ),
+        scheduler=scheduler,
+        bus=bus,
+        guard=guard,
+        controller=controller,
+    )
+    ctx.last_monitor = MonitorInfo(index=-1, left=0, top=0, width=400, height=300)
+
+    # Smaller same-named control OUTSIDE the ROI (would rank first by area) ...
+    outside_small = TextElement(
+        index=1, text="开始", confidence=0.99, bbox=(55, 56, 65, 64), center=(60, 60)
+    )
+    # ... and the intended, larger popup target INSIDE the ROI.
+    inside = _el(2, "开始", (300, 240))
+
+    try:
+        assert ctx.process_frame(_plate("b"), [outside_small, inside]) == "INTERRUPT_POPUP"
+        assert controller.click.call_count == 1
+        assert controller.click.call_args == call(300, 240, button="left", clicks=1)
+    finally:
+        scheduler.shutdown()
+
+
+def test_leader_recovers_online_even_when_fsm_state_was_rewritten() -> None:
+    """BUG-14a: recovery must work when a cross-window event rewrote either state holder."""
+    scheduler = PriorityIOScheduler(starvation_seconds=60.0)
+    bus = EventBus()
+    guard = ExceptionGuard(bus=bus, scheduler=scheduler)
+    leader = WindowContext(
+        profile=WindowProfile("leader-14a", hwnd=201, role_type="LEADER", mode="FAST_LOCAL"),
+        scheduler=scheduler,
+        bus=bus,
+        guard=guard,
+        controller=MagicMock(),
+    )
+    leader.last_monitor = MonitorInfo(index=-1, left=0, top=0, width=400, height=300)
+    try:
+        # (a) The micro-FSM was overwritten while paused -> the entry `self.state` catches it.
+        leader.state = WindowState.PAUSED_PEER_OFFLINE
+        leader.fsm.force_state(MicroFSM.IDLE)
+        assert leader.process_frame(_plate("b"), []) != "PAUSED_PEER_OFFLINE"
+        assert leader.state == WindowState.ONLINE
+        assert leader.fsm.state == MicroFSM.IDLE
+
+        # (b) `self.state` was overwritten but the FSM still reports PAUSED_PEER_OFFLINE
+        #     -> the FSM branch of the recovery guard must still release it.
+        leader.state = WindowState.ONLINE
+        leader.fsm.force_state(MicroFSM.PAUSED_PEER_OFFLINE)
+        leader.process_frame(_plate("b"), [])
+        assert leader.state == WindowState.ONLINE
+        assert leader.fsm.state == MicroFSM.IDLE
+    finally:
+        scheduler.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# 16. Topology hot reload under threads (BUG-12a) + default monotonic clock (BUG-12b)
+# --------------------------------------------------------------------------- #
+def test_topology_graph_concurrent_reload_and_route_are_race_free(tmp_path: Path) -> None:
+    """BUG-12a: concurrent `reload_if_modified()` + `plan_route()` must never raise."""
+    graph_path = tmp_path / "world.json"
+    graph_path.write_text(
+        json.dumps(
+            {
+                "nodes": {"hub": {"node_id": "hub"}, "beta": {"node_id": "beta"}},
+                "edges": [
+                    {
+                        "source": "hub",
+                        "target": "beta",
+                        "cost": 1.5,
+                        "transition_type": "hotkey",
+                        "payload": {"keys": ["M"]},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    graph = TopologyGraph.from_file(graph_path)
+    assert len(graph.plan_route("hub", "beta")) == 1
+
+    errors: list[BaseException] = []
+    reloads = 0
+    stop = threading.Event()
+
+    def _mtime_worker() -> None:
+        # Only the mtime is bumped while the payload stays valid, so readers can never
+        # observe a truncated config (and Windows never hits a file-replace conflict).
+        while not stop.is_set():
+            os.utime(graph_path, None)
+
+    def _reload_worker() -> None:
+        nonlocal reloads
+        while not stop.is_set():
+            try:
+                if graph.reload_if_modified():
+                    reloads += 1
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+    def _route_worker() -> None:
+        while not stop.is_set():
+            try:
+                assert len(graph.plan_route("hub", "beta")) == 1
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_mtime_worker)]
+    threads += [threading.Thread(target=_reload_worker) for _ in range(2)]
+    threads += [threading.Thread(target=_route_worker) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    time.sleep(0.25)
+    stop.set()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert reloads > 0  # the concurrent hot-reload path was actually exercised
+
+
+def test_navigation_step_defaults_to_monotonic_clock_for_unstick() -> None:
+    """BUG-12b: omitting `now` must still let the stuck timeout elapse."""
+    graph = _single_node_graph()
+    nav = NavigationController(
+        graph, stuck_timeout_sec=0.05, stuck_min_delta=1.0, unstick_offset_px=80
+    )
+    image = Image.new("RGB", (200, 200), color=(30, 30, 30))
+    goal = NavigationGoal(
+        target_node="station_alpha", target_pos=(500.0, 500.0), arrival_radius=5.0
+    )
+
+    # First tick anchors the position and plans a MOVING click.
+    assert nav.step("station_alpha", goal, image, [], observed_pos=(100.0, 100.0)).status == "MOVING"
+
+    # No movement after `stuck_timeout_sec`, still without an explicit `now`.
+    time.sleep(0.2)
+    assert (
+        nav.step("station_alpha", goal, image, [], observed_pos=(100.0, 100.0)).status
+        == "UNSTICKING"
+    )

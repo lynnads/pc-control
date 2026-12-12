@@ -17,6 +17,8 @@ import json
 import math
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
 
 from PIL import Image
@@ -307,18 +309,22 @@ class TopologyGraph:
         self.source_path: Path | None = Path(source_path) if source_path is not None else None
         self._adj: dict[str, list[RouteEdge]] = {}
         self._mtime_ns: int | None = None
+        # Guards nodes/edges/_adj against the concurrent hot-reload performed by the
+        # scheduler's worker threads (BUG-12).
+        self._lock = threading.RLock()
         self._rebuild()
         self._record_mtime()
 
     # --- construction helpers ---
     def _rebuild(self) -> None:
-        adjacency: dict[str, list[RouteEdge]] = {node_id: [] for node_id in self.nodes}
-        for edge in self.edges:
-            adjacency.setdefault(edge.source, []).append(edge)
-            self.nodes.setdefault(edge.source, MapNode(node_id=edge.source))
-            self.nodes.setdefault(edge.target, MapNode(node_id=edge.target))
-            adjacency.setdefault(edge.target, [])
-        self._adj = adjacency
+        with self._lock:
+            adjacency: dict[str, list[RouteEdge]] = {node_id: [] for node_id in self.nodes}
+            for edge in self.edges:
+                adjacency.setdefault(edge.source, []).append(edge)
+                self.nodes.setdefault(edge.source, MapNode(node_id=edge.source))
+                self.nodes.setdefault(edge.target, MapNode(node_id=edge.target))
+                adjacency.setdefault(edge.target, [])
+            self._adj = adjacency
 
     def _record_mtime(self) -> None:
         if self.source_path is not None and self.source_path.exists():
@@ -378,65 +384,67 @@ class TopologyGraph:
 
     def reload_if_modified(self) -> bool:
         """Reload nodes/edges in-place when the source file `mtime` changed; return changed?"""
-        if self.source_path is None or not self.source_path.exists():
-            return False
-        current_mtime = self.source_path.stat().st_mtime_ns
-        if self._mtime_ns is not None and current_mtime == self._mtime_ns:
-            return False
-        reloaded = TopologyGraph.from_file(self.source_path)
-        self.nodes = reloaded.nodes
-        self.edges = reloaded.edges
-        self._rebuild()
-        self._mtime_ns = current_mtime
-        return True
+        with self._lock:
+            if self.source_path is None or not self.source_path.exists():
+                return False
+            current_mtime = self.source_path.stat().st_mtime_ns
+            if self._mtime_ns is not None and current_mtime == self._mtime_ns:
+                return False
+            reloaded = TopologyGraph.from_file(self.source_path)
+            self.nodes = reloaded.nodes
+            self.edges = reloaded.edges
+            self._rebuild()
+            self._mtime_ns = current_mtime
+            return True
 
     def plan_route(self, start_node: str, goal_node: str) -> list[RouteEdge]:
         """Standard-library `heapq` Dijkstra shortest path between two nodes."""
-        if start_node not in self.nodes:
-            raise KeyError(start_node)
-        if goal_node not in self.nodes:
-            raise KeyError(goal_node)
-        if start_node == goal_node:
-            return []
-        for edge in self.edges:
-            if float(edge.cost) < 0:
-                raise ValueError(f"Negative edge cost {edge.cost!r} is not allowed")
+        with self._lock:
+            if start_node not in self.nodes:
+                raise KeyError(start_node)
+            if goal_node not in self.nodes:
+                raise KeyError(goal_node)
+            if start_node == goal_node:
+                return []
+            for edge in self.edges:
+                if float(edge.cost) < 0:
+                    raise ValueError(f"Negative edge cost {edge.cost!r} is not allowed")
 
-        dist: dict[str, float] = {start_node: 0.0}
-        prev: dict[str, RouteEdge] = {}
-        counter = 0
-        heap: list[tuple[float, int, str]] = [(0.0, counter, start_node)]
-        settled: set[str] = set()
+            dist: dict[str, float] = {start_node: 0.0}
+            prev: dict[str, RouteEdge] = {}
+            counter = 0
+            heap: list[tuple[float, int, str]] = [(0.0, counter, start_node)]
+            settled: set[str] = set()
 
-        while heap:
-            cur_dist, _seq, node = heapq.heappop(heap)
-            if node in settled:
-                continue
-            settled.add(node)
-            if node == goal_node:
-                break
-            for edge in self._adj.get(node, ()):
-                nxt = edge.target
-                if nxt in settled:
+            while heap:
+                cur_dist, _seq, node = heapq.heappop(heap)
+                if node in settled:
                     continue
-                candidate = cur_dist + float(edge.cost)
-                if candidate < dist.get(nxt, math.inf):
-                    dist[nxt] = candidate
-                    prev[nxt] = edge
-                    counter += 1
-                    heapq.heappush(heap, (candidate, counter, nxt))
+                settled.add(node)
+                if node == goal_node:
+                    break
+                for edge in self._adj.get(node, ()):
+                    nxt = edge.target
+                    if nxt in settled:
+                        continue
+                    candidate = cur_dist + float(edge.cost)
+                    if candidate < dist.get(nxt, math.inf):
+                        dist[nxt] = candidate
+                        prev[nxt] = edge
+                        counter += 1
+                        heapq.heappush(heap, (candidate, counter, nxt))
 
-        if goal_node not in prev:
-            raise LookupError(f"No directed path from {start_node!r} to {goal_node!r}")
+            if goal_node not in prev:
+                raise LookupError(f"No directed path from {start_node!r} to {goal_node!r}")
 
-        route: list[RouteEdge] = []
-        cursor = goal_node
-        while cursor != start_node:
-            edge = prev[cursor]
-            route.append(edge)
-            cursor = edge.source
-        route.reverse()
-        return route
+            route: list[RouteEdge] = []
+            cursor = goal_node
+            while cursor != start_node:
+                edge = prev[cursor]
+                route.append(edge)
+                cursor = edge.source
+            route.reverse()
+            return route
 
     def snap_nearest_landmark(
         self,
@@ -444,21 +452,24 @@ class TopologyGraph:
         pos: tuple[float, float],
     ) -> tuple[str, tuple[float, float], float] | None:
         """Return `(landmark_name, (lx, ly), distance)` for the closest landmark, or `None`."""
-        node = self.nodes.get(node_id)
-        if node is None or not node.landmarks:
-            return None
-        best_name: str | None = None
-        best_pos: tuple[float, float] | None = None
-        best_dist = math.inf
-        for name, landmark in node.landmarks.items():
-            dist = math.hypot(float(landmark[0]) - float(pos[0]), float(landmark[1]) - float(pos[1]))
-            if dist < best_dist:
-                best_dist = dist
-                best_name = name
-                best_pos = (float(landmark[0]), float(landmark[1]))
-        if best_name is None or best_pos is None:
-            return None
-        return (best_name, best_pos, best_dist)
+        with self._lock:
+            node = self.nodes.get(node_id)
+            if node is None or not node.landmarks:
+                return None
+            best_name: str | None = None
+            best_pos: tuple[float, float] | None = None
+            best_dist = math.inf
+            for name, landmark in node.landmarks.items():
+                dist = math.hypot(
+                    float(landmark[0]) - float(pos[0]), float(landmark[1]) - float(pos[1])
+                )
+                if dist < best_dist:
+                    best_dist = dist
+                    best_name = name
+                    best_pos = (float(landmark[0]), float(landmark[1]))
+            if best_name is None or best_pos is None:
+                return None
+            return (best_name, best_pos, best_dist)
 
 
 # --------------------------------------------------------------------------- #
@@ -526,7 +537,9 @@ class NavigationController:
     ) -> NavigationStepResult:
         """Evaluate one navigation tick and return the next action to take."""
         self.graph.reload_if_modified()
-        cur_now = 0.0 if now is None else float(now)
+        # Default to the monotonic clock: a literal 0.0 never advances, so the stuck
+        # timeout could never elapse for callers that omit `now` (BUG-12).
+        cur_now = time.monotonic() if now is None else float(now)
 
         if current_node != goal.target_node:
             return self._transition_step(current_node, goal, image, elements)

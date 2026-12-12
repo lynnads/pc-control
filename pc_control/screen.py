@@ -590,6 +590,9 @@ def is_black_frame(image: Image.Image, max_mean: float = 3.0, max_std: float = 2
 
 
 _GDI_API_READY = False
+# Serializes the one-time ctypes signature setup: concurrent first screenshots from the
+# multi-window worker pool would otherwise race on `argtypes`/`restype` (BUG-14b).
+_GDI_API_LOCK = threading.Lock()
 
 
 def _configure_print_window_api() -> None:
@@ -601,40 +604,43 @@ def _configure_print_window_api() -> None:
     global _GDI_API_READY
     if _GDI_API_READY:
         return
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
+    with _GDI_API_LOCK:
+        if _GDI_API_READY:
+            return
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
 
-    user32.GetWindowDC.argtypes = [wintypes.HWND]
-    user32.GetWindowDC.restype = wintypes.HDC
-    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
-    user32.ReleaseDC.restype = ctypes.c_int
-    user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
-    user32.PrintWindow.restype = wintypes.BOOL
-    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-    user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetWindowDC.argtypes = [wintypes.HWND]
+        user32.GetWindowDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        user32.PrintWindow.restype = wintypes.BOOL
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
 
-    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
-    gdi32.CreateCompatibleDC.restype = wintypes.HDC
-    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
-    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
-    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
-    gdi32.SelectObject.restype = wintypes.HGDIOBJ
-    gdi32.GetDIBits.argtypes = [
-        wintypes.HDC,
-        wintypes.HBITMAP,
-        wintypes.UINT,
-        wintypes.UINT,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        wintypes.UINT,
-    ]
-    gdi32.GetDIBits.restype = ctypes.c_int
-    gdi32.DeleteDC.argtypes = [wintypes.HDC]
-    gdi32.DeleteDC.restype = wintypes.BOOL
-    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
-    gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        gdi32.GetDIBits.restype = ctypes.c_int
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
 
-    _GDI_API_READY = True
+        _GDI_API_READY = True
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):

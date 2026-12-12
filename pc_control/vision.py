@@ -299,7 +299,13 @@ def match_template(
     When the template carries a transparent Alpha channel and `use_alpha_mask=True`, an Alpha
     mask is applied (with NaN/Inf sanitization) to ignore the transparent background.
     """
-    source_img = Image.open(template) if isinstance(template, (str, Path)) else template
+    if isinstance(template, (str, Path)):
+        # Decode into memory inside the context manager so the file handle is released
+        # immediately; otherwise Windows keeps the template file locked (BUG-11).
+        with Image.open(template) as src:
+            source_img = src.copy()
+    else:
+        source_img = template
 
     haystack_img = image
     offset_x = 0
@@ -346,12 +352,18 @@ def match_template(
     min_dist_x = tw * 0.5
     min_dist_y = th * 0.5
     for score, x1, y1 in candidates:
-        x2, y2 = x1 + tw, y1 + th
-        cx, cy = x1 + tw // 2, y1 + th // 2
-        box = (x1, y1, x2, y2)
+        # NMS must compare in the ORIGINAL image space: `prev.bbox`/`prev.center` are already
+        # shifted by the ROI offset, so the candidate box is mapped the same way first (BUG-09).
+        gx1 = x1 + offset_x
+        gy1 = y1 + offset_y
+        gx2 = gx1 + tw
+        gy2 = gy1 + th
+        gcx = gx1 + tw // 2
+        gcy = gy1 + th // 2
+        gbox = (gx1, gy1, gx2, gy2)
         if any(
-            _bbox_iou(box, prev.bbox) > 0.3
-            or (abs(cx - prev.center[0]) < min_dist_x and abs(cy - prev.center[1]) < min_dist_y)
+            _bbox_iou(gbox, prev.bbox) > 0.3
+            or (abs(gcx - prev.center[0]) < min_dist_x and abs(gcy - prev.center[1]) < min_dist_y)
             for prev in kept
         ):
             continue
@@ -360,8 +372,8 @@ def match_template(
                 index=len(kept) + 1,
                 text="Template",
                 confidence=score,
-                bbox=(x1 + offset_x, y1 + offset_y, x2 + offset_x, y2 + offset_y),
-                center=(cx + offset_x, cy + offset_y),
+                bbox=gbox,
+                center=(gcx, gcy),
                 control_type="Icon",
                 source="template",
             )
@@ -526,6 +538,7 @@ class VLMClient:
         model: str | None = None,
         image_max_width: int | None = None,
         image_quality: int = 75,
+        timeout: float | None = None,
     ) -> None:
         resolved_key = api_key or os.getenv("PC_CONTROL_API_KEY") or os.getenv("OPENAI_API_KEY")
         resolved_url = base_url or os.getenv("PC_CONTROL_BASE_URL") or os.getenv("OPENAI_BASE_URL")
@@ -541,11 +554,22 @@ class VLMClient:
             except ValueError:
                 self.image_max_width = 1024
         self.image_quality = image_quality
+        if timeout is not None:
+            self.timeout = float(timeout)
+        else:
+            # Guard every request with a bounded timeout so a hung compatible endpoint
+            # cannot block the scheduler's worker pool indefinitely (BUG-13).
+            raw_timeout = os.getenv("PC_CONTROL_TIMEOUT", "30")
+            try:
+                parsed_timeout = float(raw_timeout)
+                self.timeout = parsed_timeout if parsed_timeout > 0 else 30.0
+            except (TypeError, ValueError):
+                self.timeout = 30.0
         if not resolved_key:
             raise ValueError(
                 "Missing API key. Set PC_CONTROL_API_KEY or OPENAI_API_KEY in environment."
             )
-        self._client = OpenAI(api_key=resolved_key, base_url=resolved_url)
+        self._client = OpenAI(api_key=resolved_key, base_url=resolved_url, timeout=self.timeout)
 
     def ping(self) -> str:
         """Send a minimal vision request to verify API key, endpoint, and model connectivity."""

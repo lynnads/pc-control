@@ -5,6 +5,8 @@ from __future__ import annotations
 import ctypes
 import json
 from pathlib import Path
+import random
+import threading
 from unittest.mock import MagicMock, call, patch
 
 from PIL import Image, ImageDraw
@@ -241,6 +243,7 @@ def test_rank_windows_exact_match_and_filters_slivers() -> None:
 def test_vlm_client_ping_and_missing_key_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PC_CONTROL_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("PC_CONTROL_TIMEOUT", raising=False)
     with pytest.raises(ValueError, match="Missing API key"):
         VLMClient()
 
@@ -255,7 +258,10 @@ def test_vlm_client_ping_and_missing_key_error(monkeypatch: pytest.MonkeyPatch) 
 
     assert reply == "OK"
     assert client.base_url == "https://example.test/v1"
-    mock_openai.assert_called_once_with(api_key="test-key", base_url="https://example.test/v1")
+    # The bounded per-request timeout (BUG-13) is always forwarded to the SDK client.
+    mock_openai.assert_called_once_with(
+        api_key="test-key", base_url="https://example.test/v1", timeout=30.0
+    )
     call_kwargs = fake_client.chat.completions.create.call_args.kwargs
     assert call_kwargs["model"] == "test-vl"
     content_parts = call_kwargs["messages"][0]["content"]
@@ -511,6 +517,153 @@ def test_skill_cache_composite_index_and_near_duplicate_dedup(tmp_path: Path) ->
         )
         assert third != first
         assert cache._conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0] == 2
+
+
+# --------------------------------------------------------------------------- #
+# T8 (BUG-09 / BUG-11): template matching NMS in the ROI-offset space + handle
+# --------------------------------------------------------------------------- #
+def _noise_canvas(width: int, height: int, seed: int) -> Image.Image:
+    """A deterministic high-texture canvas so only the pasted patch scores highly."""
+    rng = random.Random(seed)
+    return Image.frombytes("RGB", (width, height), rng.randbytes(width * height * 3))
+
+
+def _distinctive_patch() -> Image.Image:
+    patch = Image.new("RGB", (40, 40), color=(28, 28, 32))
+    draw = ImageDraw.Draw(patch)
+    draw.rectangle([4, 4, 18, 18], fill=(238, 62, 62))
+    draw.rectangle([22, 22, 36, 36], fill=(58, 238, 58))
+    draw.ellipse([20, 4, 34, 18], fill=(62, 62, 238))
+    draw.line([0, 39, 39, 0], fill=(250, 250, 250), width=2)
+    return patch
+
+
+def test_match_template_roi_nms_deduplicates_overlapping_hits() -> None:
+    """BUG-09: NMS must compare candidates in the ORIGINAL image space when a ROI is used.
+
+    With a non-zero ROI offset the old code compared local candidate boxes against
+    already-shifted `kept` boxes, so adjacent peaks were never merged and the same icon
+    was reported up to `max_results` times.
+    """
+    canvas = _noise_canvas(400, 300, seed=20240607)
+    template = _distinctive_patch()
+    canvas.paste(template, (100, 90))
+
+    # roi -> crop origin (40, 30); the true match is at global (100, 90) == local (60, 60).
+    hits = match_template(
+        canvas,
+        template,
+        threshold=0.75,
+        max_results=5,
+        roi=(0.1, 0.1, 0.9, 0.9),
+    )
+
+    assert len(hits) == 1
+    assert hits[0].bbox == (100, 90, 140, 130)
+    assert hits[0].center == (120, 110)
+    assert hits[0].source == "template"
+
+
+def test_match_template_releases_template_file_handle(tmp_path: Path) -> None:
+    """BUG-11: a `Path` template must be decoded fully so Windows can delete the file."""
+    canvas = _noise_canvas(200, 150, seed=990011)
+    template_path = tmp_path / "icon.png"
+    _distinctive_patch().save(template_path)
+
+    hits = match_template(canvas, template_path, threshold=0.75)
+    # (No match expected here; we only need the file handle released after the call.)
+    assert isinstance(hits, list)
+
+    template_path.unlink()  # must not raise PermissionError on Windows
+    assert not template_path.exists()
+
+
+# --------------------------------------------------------------------------- #
+# T11 (BUG-13): VLMClient per-request timeout
+# --------------------------------------------------------------------------- #
+def test_vlm_client_timeout_default_env_fallback_and_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PC_CONTROL_TIMEOUT", raising=False)
+    with patch("pc_control.vision.OpenAI") as openai_cls:
+        client = VLMClient(api_key="test-key")
+        assert client.timeout == 30.0
+        assert openai_cls.call_args.kwargs["timeout"] == 30.0
+
+        monkeypatch.setenv("PC_CONTROL_TIMEOUT", "12.5")
+        VLMClient(api_key="test-key")
+        assert openai_cls.call_args.kwargs["timeout"] == 12.5
+
+        # Non-positive and non-numeric values fall back to the safe default.
+        monkeypatch.setenv("PC_CONTROL_TIMEOUT", "0")
+        VLMClient(api_key="test-key")
+        assert openai_cls.call_args.kwargs["timeout"] == 30.0
+
+        monkeypatch.setenv("PC_CONTROL_TIMEOUT", "not-a-number")
+        VLMClient(api_key="test-key")
+        assert openai_cls.call_args.kwargs["timeout"] == 30.0
+
+        # An explicit constructor argument always wins over the environment.
+        VLMClient(api_key="test-key", timeout=5)
+        assert openai_cls.call_args.kwargs["timeout"] == 5.0
+
+
+# --------------------------------------------------------------------------- #
+# T12 (BUG-14b): one-time GDI signature setup must be race-free
+# --------------------------------------------------------------------------- #
+class _CountingWindll:
+    """Counts how often the GDI configuration body actually touches the DLLs."""
+
+    def __init__(self) -> None:
+        self.user32_accesses = 0
+        self.gdi32_accesses = 0
+        self._user32 = MagicMock()
+        self._gdi32 = MagicMock()
+
+    @property
+    def user32(self) -> MagicMock:
+        self.user32_accesses += 1
+        return self._user32
+
+    @property
+    def gdi32(self) -> MagicMock:
+        self.gdi32_accesses += 1
+        return self._gdi32
+
+
+class _FakeCtypes:
+    def __init__(self) -> None:
+        self.windll = _CountingWindll()
+        self.c_int = ctypes.c_int
+        self.POINTER = ctypes.POINTER
+        self.c_void_p = ctypes.c_void_p
+
+
+def test_gdi_api_signatures_are_configured_exactly_once_under_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-14b: the double-checked lock must let only one thread configure signatures."""
+    import pc_control.screen as screen_mod
+
+    fake_ctypes = _FakeCtypes()
+    monkeypatch.setattr(screen_mod, "ctypes", fake_ctypes)
+    monkeypatch.setattr(screen_mod, "_GDI_API_READY", False)
+
+    barrier = threading.Barrier(8)
+
+    def _worker() -> None:
+        barrier.wait()
+        screen_mod._configure_print_window_api()
+
+    threads = [threading.Thread(target=_worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert screen_mod._GDI_API_READY is True
+    assert fake_ctypes.windll.user32_accesses == 1
+    assert fake_ctypes.windll.gdi32_accesses == 1
 
 
 
