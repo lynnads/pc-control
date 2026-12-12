@@ -146,7 +146,9 @@ def test_main_restores_stdout_and_closes_log_on_error(monkeypatch, tmp_path) -> 
         L.main()
 
     assert sys.stdout is before          # try/finally 已恢复 stdout
-    assert "等待游戏登录窗口出现" in log.read_text(encoding="utf-8")
+    content = log.read_text(encoding="utf-8")
+    assert "等待游戏登录窗口出现" in content
+    assert "RuntimeError: boom" in content  # except 在 _Tee 卸载前已把堆栈写入日志
 
 
 # --------------------------------------------------------------------------- #

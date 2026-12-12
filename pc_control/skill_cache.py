@@ -82,6 +82,24 @@ def _ratio_from_nx_ny(nx: Any, ny: Any) -> list[float] | None:
     return [rx, ry]
 
 
+def _apply_click_modifiers(step: dict[str, Any], action_json: dict[str, Any]) -> dict[str, Any]:
+    """Carry `button` / `clicks` from a cached click action onto a playbook step.
+
+    Without this, exporting a right-click or double-click skill degrades it into a plain
+    left single click.
+    """
+    button = action_json.get("button")
+    if button is not None and str(button).strip() and str(button).strip().lower() != "left":
+        step["button"] = str(button).strip()
+    try:
+        clicks = int(action_json.get("clicks", 1))
+    except (TypeError, ValueError):
+        clicks = 1
+    if clicks > 1:
+        step["clicks"] = clicks
+    return step
+
+
 def _skill_action_to_playbook_step(record: SkillRecord) -> dict[str, Any] | None:
     """Convert a cached skill's action into a PlaybookRunner step, or None when unsupported."""
     action_json = record.action_json
@@ -95,14 +113,16 @@ def _skill_action_to_playbook_step(record: SkillRecord) -> dict[str, Any] | None
             if ratio is not None:
                 step["fallback_ratio"] = ratio
                 step["use_fallback_ratio"] = True
-            return step
+            return _apply_click_modifiers(step, action_json)
         if ratio is not None:
-            return {"action": "click_ratio", "ratio": ratio}
+            return _apply_click_modifiers({"action": "click_ratio", "ratio": ratio}, action_json)
         return None
 
     if action == "click":
         ratio = _ratio_from_nx_ny(action_json.get("nx"), action_json.get("ny"))
-        return {"action": "click_ratio", "ratio": ratio} if ratio is not None else None
+        if ratio is None:
+            return None
+        return _apply_click_modifiers({"action": "click_ratio", "ratio": ratio}, action_json)
 
     if action == "drag":
         start = _ratio_from_nx_ny(action_json.get("start_nx"), action_json.get("start_ny"))

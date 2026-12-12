@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -713,6 +714,40 @@ def _resolve_world_graph_path(
     return str(raw).strip() if raw else None
 
 
+def _lan_ip() -> str | None:
+    """Best-effort primary LAN IPv4 address (no packets are sent)."""
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return str(sock.getsockname()[0])
+    except Exception:  # noqa: BLE001 - fully offline hosts simply get no hint
+        return None
+    finally:
+        sock.close()
+
+
+def _configure_dashboard(engine: Any, hub: Any, server: Any, host: str) -> None:
+    """Attach the live dashboard URL to the hub/notifier and print access links."""
+    port = server.bound_port
+    token = hub.token
+    if host == "0.0.0.0":
+        loopback = f"http://127.0.0.1:{port}/?token={token}"
+        hub.dashboard_url = loopback
+        print(f"Web dashboard (localhost): {loopback}")
+        lan_ip = _lan_ip()
+        if lan_ip:
+            print(f"Web dashboard (LAN):       http://{lan_ip}:{port}/?token={token}")
+    else:
+        hub.dashboard_url = f"http://{host}:{port}/?token={token}"
+        print(f"Web dashboard: {hub.dashboard_url}")
+    print("Open it on your PC or a phone on the same LAN to monitor and clear verification.")
+    notifier = getattr(engine, "notifier", None)
+    if notifier is not None and getattr(notifier, "webhook_url", None):
+        notifier.dashboard_url = hub.dashboard_url
+
+
 def main(argv: list[str] | None = None) -> int:
     project_env = Path(__file__).resolve().parent.parent / ".env"
     if project_env.exists():
@@ -826,6 +861,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to a world topology graph JSON/YAML (overrides config world_graph_path)",
     )
     p_multi.add_argument("--dry-run", action="store_true", help="Perceive and plan without real clicks/keys")
+    p_multi.add_argument(
+        "--web-port",
+        type=int,
+        default=None,
+        help="Start the local web monitor/takeover dashboard on this port (disabled by default)",
+    )
+    p_multi.add_argument(
+        "--web-host",
+        default="127.0.0.1",
+        help="Dashboard bind host (default: 127.0.0.1; use 0.0.0.0 to expose on the LAN)",
+    )
+    p_multi.add_argument(
+        "--web-token",
+        default=None,
+        help="Dashboard access token (default: a random token is generated and printed)",
+    )
 
     p_skills = sub.add_parser("skills", help="Inspect, prune, or export distilled skills from a cache")
     skills_sub = p_skills.add_subparsers(dest="skills_command", required=True)
@@ -878,7 +929,80 @@ def main(argv: list[str] | None = None) -> int:
         help="Directory for saved template crops (default: assets)",
     )
 
+    p_mcp = sub.add_parser(
+        "mcp-serve",
+        help="Run pc-control as a stdio MCP (Model Context Protocol) server",
+    )
+    p_mcp.add_argument(
+        "--allow-window",
+        action="append",
+        default=None,
+        metavar="TITLE",
+        help="Window title substring allowlist (repeatable; enables a strict whitelist)",
+    )
+    p_mcp.add_argument(
+        "--deny-window",
+        action="append",
+        default=None,
+        metavar="TITLE",
+        help="Extra window title substring denylist, appended to the built-in list (repeatable)",
+    )
+    p_mcp.add_argument(
+        "--allow-dangerous-hotkeys",
+        action="store_true",
+        help="Permit high-risk hotkeys (win+r, alt+f4, ctrl+alt+delete, ...)",
+    )
+    p_mcp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Locate/plan without sending real clicks or keys (also PC_CONTROL_MCP_DRY_RUN=1)",
+    )
+    p_mcp.add_argument(
+        "--max-actions-per-10s",
+        type=int,
+        default=20,
+        help="Sliding-window write-action rate limit (<=0 disables; default: 20)",
+    )
+    p_mcp.add_argument(
+        "--audit-log",
+        default=None,
+        help="Path to a JSONL audit log (default: disabled)",
+    )
+    p_mcp.add_argument(
+        "--stop-key",
+        default="f12",
+        help="Emergency stop hotkey name (default: f12)",
+    )
+
     args = parser.parse_args(argv)
+
+    if args.command == "mcp-serve":
+        from pc_control.mcp_policy import MCPPolicyConfig
+        from pc_control.mcp_server import run_stdio_server
+
+        env_dry = os.environ.get("PC_CONTROL_MCP_DRY_RUN", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        builtin_deny = tuple(MCPPolicyConfig().deny_windows)
+        policy_config = MCPPolicyConfig(
+            allow_windows=tuple(args.allow_window or ()),
+            deny_windows=builtin_deny + tuple(args.deny_window or ()),
+            allow_dangerous_hotkeys=bool(args.allow_dangerous_hotkeys),
+            dry_run=bool(args.dry_run or env_dry),
+            max_actions_per_10s=int(args.max_actions_per_10s),
+            audit_log_path=args.audit_log,
+        )
+        try:
+            return run_stdio_server(policy_config, stop_key=args.stop_key)
+        except RuntimeError as exc:
+            print(f"MCP server error: {exc}", file=sys.stderr)
+            return 2
+        except (EmergencyStopError, KeyboardInterrupt) as exc:
+            print(f"Stopped: {exc}", file=sys.stderr)
+            return 130
+
     if args.command == "list-windows":
         windows = find_windows()
         for win in windows:
@@ -941,6 +1065,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"World graph load failed ({graph_path}): {exc}", file=sys.stderr)
                 world_graph = None
         skill_cache = SkillCache(cache_path) if cache_path else None
+        web_hub = None
+        web_server = None
+        if args.web_port is not None:
+            from pc_control.web_hub import WebHub
+            from pc_control.web_server import DashboardServer
+
+            web_hub = WebHub(token=args.web_token)
+            web_server = DashboardServer(web_hub, host=args.web_host, port=args.web_port)
         try:
             with FailsafeGuard(stop_key="f12") as guard:
                 controller = InputController(stop_event=guard.stop_event)
@@ -960,7 +1092,11 @@ def main(argv: list[str] | None = None) -> int:
                     skill_cache=skill_cache,
                     starvation_seconds=starvation_seconds,
                     world_graph=world_graph,
+                    web_hub=web_hub,
                 )
+                if web_server is not None:
+                    web_server.start()
+                    _configure_dashboard(engine, web_hub, web_server, args.web_host)
                 try:
                     engine.run(stop_event=guard.stop_event)
                 finally:
@@ -969,6 +1105,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Aborted: {exc}", file=sys.stderr)
             return 130
         finally:
+            if web_server is not None:
+                web_server.stop()
             if skill_cache is not None:
                 skill_cache.close()
         return 0
@@ -1065,16 +1203,15 @@ def main(argv: list[str] | None = None) -> int:
                 window_title=args.window,
                 monitor_index=args.monitor,
             )
-        except (FileNotFoundError, ValueError, TypeError) as exc:
+            launch_calibrator(
+                image_path=args.image,
+                window_title=args.window,
+                monitor_index=args.monitor,
+                output_dir=args.output_dir,
+            )
+        except (FileNotFoundError, LookupError, ValueError, TypeError) as exc:
             print(f"Calibrate error: {exc}", file=sys.stderr)
             return 2
-
-        launch_calibrator(
-            image_path=args.image,
-            window_title=args.window,
-            monitor_index=args.monitor,
-            output_dir=args.output_dir,
-        )
         return 0
 
     config = AgentConfig(

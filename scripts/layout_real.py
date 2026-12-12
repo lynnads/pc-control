@@ -612,6 +612,12 @@ def main() -> None:
         img, info = capture_screen(_safe_monitor_index())
         img.save(OUT)
         print(f"captured {info.width}x{info.height} -> {OUT}", flush=True)
+    except Exception:
+        # 必须在 finally 卸载 _Tee / 关闭 _logf 之前落盘，否则外层捕获时日志里没有堆栈。
+        import traceback
+
+        print(traceback.format_exc(), flush=True)
+        raise
     finally:
         sys.stdout = _orig_stdout
         _logf.flush()

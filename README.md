@@ -250,6 +250,35 @@ pc-control calibrate --window "Notepad"
 pc-control calibrate --monitor 2 --output-dir assets
 ```
 
+### 11. 本地 Web 监控与远程过验证面板（`run-multi --web-port`）
+
+多窗并发任务遇到滑块 / 图选 / 短信验证码等「安全验证」时，引擎会自动把该窗口置为 `PAUSED_VERIFY` 并暂停调度，**检测阶段绝不点击**。此时可开启零依赖（仅标准库 `http.server`）的本地监控面板，用同一局域网内的手机或电脑实时查看画面并人工接管过验证，自动化与人工动作共用同一 I/O 调度器串行执行（`conflict_count` 恒为 `0`）。
+
+```powershell
+# 本机访问（默认仅监听 127.0.0.1，随机生成并打印访问 Token）
+pc-control run-multi examples/multi_window_profiles.example.json --web-port 8765
+
+# 手机同局域网远控过验证：绑定 0.0.0.0 并固定 Token
+pc-control run-multi examples/multi_window_profiles.example.json --web-port 8765 --web-host 0.0.0.0 --web-token my-secret
+```
+
+启动后终端会打印形如 `http://127.0.0.1:8765/?token=xxxx` 的访问链接（`--web-host 0.0.0.0` 时同时给出局域网 IP），浏览器打开即可：
+
+- **概况视图**：卡片式实时（1.5s 轮询）状态与指标，告警窗口（`PAUSED_VERIFY` / `OFFLINE`）自动置顶；
+- **接管视图**：放大该窗口最新帧（可选叠加 SoM 编号与手动刷新），用 `PointerEvent` 同时适配手机触屏与电脑鼠标——**点按** = 单击过验证，**按住拖拽** = 滑块拖拽过验证（位移 < 10px 判定点选、≥ 10px 判定拖拽）；亦可发送文本 / 快捷键；
+- **人工恢复**：点「验证通过并恢复」将该窗口重置为 `ONLINE` 并解除暂停（若仍有其他窗口处于验证态则保持整体暂停）；
+- **全局控制**：暂停全部 / 恢复全部 / 触发急停（等价 `F12`）。
+
+常用参数：
+
+| 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `--web-port N` | 启用面板并监听端口（不指定则完全关闭，`web_hub=None` 零开销） | 关闭 |
+| `--web-host HOST` | 绑定地址；`127.0.0.1` 仅本机，`0.0.0.0` 暴露到局域网 | `127.0.0.1` |
+| `--web-token TOKEN` | 访问 Token（`?token=` 或 `Authorization: Bearer` 校验，恒定时间比较） | 随机生成并打印 |
+
+> **安全提示**：`--web-host 0.0.0.0` 会把面板暴露给同一局域网内的所有设备，请务必设置强 `--web-token` 并仅在可信网络中使用；面板本身不做 TLS，公网环境请勿直接暴露。
+
 ---
 
 ## 梦幻西游五开一键启动（`start_wukai.cmd`）
@@ -366,6 +395,86 @@ with FailsafeGuard(stop_key=config.stop_key) as guard:
 
 ---
 
+## 作为 MCP Server 接入（stdio）
+
+`pc-control` 可作为标准 **MCP（Model Context Protocol）Server** 通过 stdio 传输接入任意 MCP 客户端（如 Trae、Claude Desktop、Cursor 等），让大模型直接调用桌面感知与控制工具。
+
+### 1. 安装可选依赖
+
+`mcp` SDK 为**可选依赖**，默认安装不拉取；需要时执行：
+
+```powershell
+pip install -e ".[mcp]"
+```
+
+> 未安装 `mcp` 时，`import pc_control.mcp_server` 仍可正常导入（SDK 为延迟导入）；只有真正启动服务时才会提示安装命令。
+
+### 2. 启动服务
+
+```powershell
+# 最简启动（F12 全局急停，默认限流 20 次/10 秒）
+pc-control mcp-serve
+
+# 强白名单 + 审计日志 + 预演模式
+pc-control mcp-serve --allow-window "记事本" --allow-window "Notepad" `
+  --audit-log traces/mcp_audit.jsonl --dry-run
+
+# 放行高危快捷键（谨慎）并追加自定义黑名单窗口
+pc-control mcp-serve --allow-dangerous-hotkeys --deny-window "cmd.exe"
+```
+
+### 3. CLI 安全参数
+
+| 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `--allow-window TITLE` | 窗口标题子串白名单（可重复；一旦提供即启用强白名单，仅允许命中窗口） | 无（全屏模式） |
+| `--deny-window TITLE` | 追加窗口标题黑名单（可重复，与内置黑名单合并） | 内置 PowerShell / Windows Terminal / 命令提示符 / 注册表编辑器 / 任务管理器等 |
+| `--allow-dangerous-hotkeys` | 放行高危组合键（`win+r`、`alt+f4`、`ctrl+alt+delete`、`win+l`、`win+x` 等） | 关闭（默认拦截） |
+| `--dry-run` | 只定位/规划，不发送真实键鼠（等价环境变量 `PC_CONTROL_MCP_DRY_RUN=1`） | 关闭 |
+| `--max-actions-per-10s N` | 10 秒滑动窗口写操作限流（`<=0` 关闭限流） | `20` |
+| `--audit-log PATH` | JSONL 审计日志路径（`type_text` 明文自动脱敏为 `<redacted:N>`） | 关闭 |
+| `--stop-key KEY` | 全局急停热键名 | `f12` |
+
+### 4. 暴露的 MCP 工具（共 15 个）
+
+- **只读感知**：`list_windows`、`observe_screen`、`locate_target`、`list_skills`
+- **原子写操作**：`click_text`、`click_template`、`click_normalized`、`type_text`、`press_hotkey`、`scroll`
+- **编排与急停**：`run_playbook`、`multi_window_start`、`multi_window_status`、`multi_window_stop`、`emergency_stop`
+
+> 所有对外坐标均为 `0..1000` 归一化值；写操作统一经 `PriorityIOScheduler` 串行化，并受窗口白/黑名单、限流与急停保护。
+
+### 5. 客户端配置示例
+
+```json
+{
+  "mcpServers": {
+    "pc-control": {
+      "command": "pc-control",
+      "args": [
+        "mcp-serve",
+        "--max-actions-per-10s", "20",
+        "--audit-log", "traces/mcp_audit.jsonl"
+      ]
+    }
+  }
+}
+```
+
+若未安装全局入口，可将 `command` 改为解释器 + 模块：
+
+```json
+{
+  "mcpServers": {
+    "pc-control": {
+      "command": "python",
+      "args": ["-m", "pc_control.agent", "mcp-serve", "--dry-run"]
+    }
+  }
+}
+```
+
+---
+
 ## 项目结构
 
 ```text
@@ -383,19 +492,26 @@ pc-control/
 │   ├── playbook.py       # YAML/JSON 混合剧本引擎（快路径、条件等待、流程控制、VLM 协同）
 │   ├── recorder.py       # 智能动作录制（UIA -> 局部 OCR -> 自动截图模板回退）
 │   ├── skill_cache.py    # 经验蒸馏缓存（状态锚点 -> 归一化动作，sqlite3 持久化 + YAML 剧本导出）
-│   └── calibrator.py     # 可视化标定工具（ROI/HSV/模板切图纯算法 + 延迟导入的 Tkinter UI）
+│   ├── calibrator.py     # 可视化标定工具（ROI/HSV/模板切图纯算法 + 延迟导入的 Tkinter UI）
+│   ├── mcp_policy.py     # MCP 安全策略引擎（窗口白/黑名单、高危键拦截、限流、脱敏、JSONL 审计）
+│   ├── mcp_runtime.py    # 无 SDK 依赖的 MCP 业务运行时（感知 / 原子写 / 剧本 / 多窗 / 急停）
+│   ├── mcp_server.py     # MCP 协议适配层（延迟导入 FastMCP，注册 15 个工具，stdio 传输）
+│   ├── web_hub.py        # Phase 3C 本地 Web 监控中枢（Token 校验 / 线程安全帧缓存 / 归一化接管动作）
+│   └── web_server.py     # Phase 3C 标准库 ThreadingHTTPServer 面板（REST API + 内嵌移动端单页）
 ├── tests/                # 仅存放离线 pytest 单元测试
 │   ├── test_pc_control.py            # 核心离线单元测试（已 Mock 桌面与网络副作用）
 │   ├── test_phase1_mvp.py            # Phase 1 剧本录制回放测试
 │   ├── test_phase2_navigation_fsm.py # Phase 2 导航 / 状态机测试
 │   ├── test_phase3a.py               # Phase 3A 技能库管理 / 标定工具 / CLI 子命令测试
+│   ├── test_phase3b_mcp.py           # Phase 3B MCP 策略引擎 / 运行时 / 协议适配离线测试
+│   ├── test_phase3c_web.py           # Phase 3C 接管调度 / WebHub / HTTP 面板 / CLI 离线测试
 │   └── test_playbook_recorder.py     # 剧本引擎与录制器测试
 ├── scripts/              # 实战脚本（不参与 pytest 收集）
 │   ├── layout_real.py                # 梦幻五开：启动 + 3x2 摆位 + 推进登录页
 │   ├── snap_slot.py                  # 预留格自动吸附监视器
 │   └── layout_probe.py               # 布局探测 / 预览（tkinter 画格演示）
 ├── examples/             # 示例剧本、多窗配置、示例脚本
-├── docs/                 # Phase 1 / Phase 2 开发规范
+├── docs/                 # Phase 1 / Phase 2 / Phase 3C 开发规范
 ├── .env.example          # VLM 环境变量模板
 ├── .gitignore
 ├── AGENTS.md             # 双 IDE 协作规则（Planner / Executor）

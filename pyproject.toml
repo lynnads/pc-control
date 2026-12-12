@@ -26,6 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
+mcp = ["mcp>=1.2.0"]
 
 [project.scripts]
 pc-control = "pc_control.agent:main"

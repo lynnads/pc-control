@@ -373,6 +373,9 @@ class CalibratorApp:
     def _draw_rect_from_roi(self, roi: NormalizedROI) -> None:
         if self._viewport is None:
             return
+        if self._rect_id is not None:
+            self.canvas.delete(self._rect_id)
+            self._rect_id = None
         x0, y0 = self._viewport.image_to_canvas(roi[0] * self.image.width, roi[1] * self.image.height)
         x1, y1 = self._viewport.image_to_canvas(roi[2] * self.image.width, roi[3] * self.image.height)
         self._rect_id = self.canvas.create_rectangle(x0, y0, x1, y1, outline="#00e0ff", width=2)
@@ -483,7 +486,8 @@ class CalibratorApp:
 
     def _capture_source(self) -> Image.Image:
         if self._image_path is not None:
-            return Image.open(self._image_path).convert("RGB")
+            with Image.open(self._image_path) as src:
+                return src.convert("RGB")
         from pc_control.screen import capture_screen, capture_window
 
         if self._window_title:
@@ -514,7 +518,8 @@ def launch_calibrator(
     )
 
     if image_path is not None:
-        image = Image.open(image_path).convert("RGB")
+        with Image.open(image_path) as src:
+            image = src.convert("RGB")
         label = str(image_path)
     elif window_title:
         from pc_control.screen import capture_window

@@ -99,6 +99,9 @@ class PriorityIOScheduler:
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._queue: list[_IORequest] = []
+        # Manual-takeover transactions bypass `pause_all()` so a human can keep
+        # driving a window that automation froze for verification (Phase 3C).
+        self._takeover_queue: list[_IORequest] = []
         self._seq = 0
         self._paused = False
         self._closed = False
@@ -162,6 +165,42 @@ class PriorityIOScheduler:
             self._cv.notify_all()
         return future.result()
 
+    def submit_takeover_sync(
+        self,
+        window_id: str,
+        hwnd: int | None,
+        action_fn: Callable[[], T],
+        focus_before_act: bool = True,
+        dry_run: bool = False,
+    ) -> T:
+        """Enqueue a manual-takeover transaction that runs even while paused.
+
+        The request is pinned to `IOPriority.P0_CRITICAL` and dispatched from a
+        dedicated queue, so a human can keep interacting with a window whose
+        automation was frozen by `pause_all()` (verification takeover). Still
+        serialized by the single worker thread, so `conflict_count` stays 0.
+        """
+        future: Future = Future()
+        with self._cv:
+            if self._closed:
+                raise RuntimeError("Scheduler closed")
+            self._seq += 1
+            self._takeover_queue.append(
+                _IORequest(
+                    priority=int(IOPriority.P0_CRITICAL),
+                    window_id=window_id,
+                    hwnd=hwnd,
+                    action_fn=action_fn,
+                    focus_before_act=bool(focus_before_act),
+                    dry_run=bool(dry_run),
+                    enqueue_time=time.monotonic(),
+                    seq=self._seq,
+                    future=future,
+                )
+            )
+            self._cv.notify_all()
+        return future.result()
+
     async def submit(
         self,
         priority: IOPriority | int,
@@ -209,8 +248,9 @@ class PriorityIOScheduler:
         """
         with self._cv:
             self._closed = True
-            pending = list(self._queue)
+            pending = list(self._queue) + list(self._takeover_queue)
             self._queue.clear()
+            self._takeover_queue.clear()
             self._cv.notify_all()
         for item in pending:
             if not item.future.done():
@@ -221,15 +261,23 @@ class PriorityIOScheduler:
     def _run(self) -> None:
         while True:
             with self._cv:
-                while not self._closed and (not self._queue or self._paused):
+                while (
+                    not self._closed
+                    and not self._takeover_queue
+                    and (self._paused or not self._queue)
+                ):
                     self._cv.wait(0.05)
                 if self._closed:
                     # Never execute residual tasks after close (even while paused).
                     break
-                if self._paused or not self._queue:
+                if self._takeover_queue:
+                    # Manual takeover always wins, even when automation is paused.
+                    item = self._takeover_queue.pop(0)
+                elif not self._paused and self._queue:
+                    item = self._pick_next()
+                    self._queue.remove(item)
+                else:
                     continue
-                item = self._pick_next()
-                self._queue.remove(item)
             self._execute(item)
 
     def _execute(self, item: _IORequest) -> None:
@@ -442,10 +490,14 @@ class AlertNotifier:
         self.callback = callback
         self.webhook_url = webhook_url
         self.timeout = float(timeout)
+        # Optional Phase 3C dashboard link appended to webhook payloads.
+        self.dashboard_url: str | None = None
 
     def notify(self, title: str, message: str, payload: dict[str, Any] | None = None) -> None:
         """Fire the local callback and/or the webhook; failures are swallowed."""
         data = dict(payload or {})
+        if self.dashboard_url and self.webhook_url and "dashboard_url" not in data:
+            data["dashboard_url"] = self.dashboard_url
         if self.callback is not None:
             try:
                 self.callback(title, message, data)
@@ -489,9 +541,16 @@ class ExceptionGuard:
         self.bus = bus
         self.scheduler = scheduler
         self._black_since: dict[str, float] = {}
+        # Last matched verification text per window (Phase 3C dashboard display).
+        self._verify_reasons: dict[str, str] = {}
 
     def reset(self, window_id: str) -> None:
         self._black_since.pop(window_id, None)
+        self._verify_reasons.pop(window_id, None)
+
+    def get_verify_reason(self, window_id: str) -> str:
+        """Return the last matched verification text for a window ('' if none)."""
+        return self._verify_reasons.get(window_id, "")
 
     def note_offline(self, window_id: str, reason: str = "") -> WindowState:
         """Mark a window offline (e.g. a `LookupError` from an invalid HWND) and broadcast."""
@@ -542,6 +601,7 @@ class ExceptionGuard:
         return None
 
     def _trigger_verify(self, window_id: str, matched_text: str) -> None:
+        self._verify_reasons[window_id] = matched_text
         if self.scheduler is not None:
             try:
                 self.scheduler.pause_all()
@@ -623,6 +683,8 @@ class WindowContext:
         self._pending_effect: dict[str, Any] | None = None
         self.last_action_summary: dict[str, Any] | None = None
         self.last_click_local: tuple[int, int] | None = None
+        # Phase 3C: matched verification text recorded when the guard pauses this window.
+        self.last_verify_reason: str = ""
         self._task = profile.custom_prompt or f"Advance window {profile.window_id}"
 
         # --- Phase 2: micro FSM, action memory, occlusion, navigation, event sync ---
@@ -826,6 +888,8 @@ class WindowContext:
         )
         if status == WindowState.PAUSED_VERIFY:
             self.state = WindowState.PAUSED_VERIFY
+            get_reason = getattr(self.guard, "get_verify_reason", None)
+            self.last_verify_reason = get_reason(self.window_id) if callable(get_reason) else ""
             return "PAUSED_VERIFY"
         if status == WindowState.OFFLINE:
             self.state = WindowState.OFFLINE
@@ -1538,6 +1602,7 @@ class MultiWindowEngine:
         alert_notifier: AlertNotifier | None = None,
         starvation_seconds: float = 3.0,
         world_graph: TopologyGraph | None = None,
+        web_hub: Any | None = None,
     ) -> None:
         enable_dpi_awareness()
         assign_unique_hwnds(profiles)
@@ -1575,9 +1640,22 @@ class MultiWindowEngine:
             )
             for profile in profiles
         ]
+        # --- Phase 3C: optional local web dashboard / manual-takeover hub ---
+        self.web_hub = web_hub
+        if self.web_hub is not None:
+            attach = getattr(self.web_hub, "attach_engine", None)
+            if callable(attach):
+                attach(self)
+            hub_url = getattr(self.web_hub, "dashboard_url", None)
+            if hub_url:
+                self.notifier.dashboard_url = hub_url
 
     def run(self, stop_event: threading.Event | None = None) -> EngineMetrics:
         """Run the capture -> guard -> decide -> act loop until done or stopped."""
+        if self.web_hub is not None:
+            attach = getattr(self.web_hub, "attach_engine", None)
+            if callable(attach):
+                attach(self, stop_event)
         cycles = 0
         try:
             with ThreadPoolExecutor(max_workers=max(1, len(self.contexts))) as pool:
@@ -1625,6 +1703,11 @@ class MultiWindowEngine:
         context.last_monitor = monitor
         elements = context.perceive(image)
         outcome = context.process_frame(image, elements)
+        if self.web_hub is not None:
+            try:
+                self.web_hub.update_frame(context.window_id, image, elements, outcome)
+            except Exception:  # noqa: BLE001 - the dashboard must never break automation
+                pass
         if self.trace_dir:
             self._save_context_trace(cycle_idx, context, image, elements, outcome)
         return outcome

@@ -494,3 +494,93 @@ def test_cli_skills_help_exits_cleanly() -> None:
     assert skills_help.value.code == 0
 
 
+# --------------------------------------------------------------------------- #
+# Follow-up fixes: click button/clicks preservation + calibrate launch errors
+# --------------------------------------------------------------------------- #
+def _make_record(action_json: dict) -> SkillRecord:
+    return SkillRecord(
+        skill_id=1,
+        task_signature="login flow",
+        window_role="DEFAULT",
+        phash=0,
+        anchor_texts=(),
+        action_json=action_json,
+        hit_count=1,
+        fail_count=0,
+    )
+
+
+def test_skill_action_preserves_right_button_and_double_click_for_click_element() -> None:
+    record = _make_record(
+        {
+            "action": "click_element",
+            "anchor_text": "确定",
+            "nx": 100,
+            "ny": 200,
+            "button": "right",
+            "clicks": 2,
+        }
+    )
+    step = _skill_action_to_playbook_step(record)
+    assert step is not None
+    assert step["action"] == "click_text"
+    assert step["query"] == "确定"
+    assert step["button"] == "right"
+    assert step["clicks"] == 2
+
+
+def test_skill_action_preserves_button_and_clicks_for_click_and_omits_left_default() -> None:
+    middle = _skill_action_to_playbook_step(
+        _make_record({"action": "click", "nx": 500, "ny": 250, "button": "middle", "clicks": 3})
+    )
+    assert middle == {"action": "click_ratio", "ratio": [0.5, 0.25], "button": "middle", "clicks": 3}
+
+    # A plain left single click must not emit redundant button/clicks keys.
+    plain = _skill_action_to_playbook_step(_make_record({"action": "click", "nx": 500, "ny": 250}))
+    assert plain == {"action": "click_ratio", "ratio": [0.5, 0.25]}
+
+    left = _skill_action_to_playbook_step(
+        _make_record({"action": "click", "nx": 500, "ny": 250, "button": "left", "clicks": 1})
+    )
+    assert "button" not in left and "clicks" not in left
+
+
+def test_export_to_playbook_keeps_button_and_clicks(tmp_path: Path) -> None:
+    from pc_control.playbook import load_playbook
+
+    with SkillCache(tmp_path / "s.db") as cache:
+        click_id = _record(
+            cache,
+            "Login Flow",
+            {"action": "click_element", "element_id": 1, "button": "right", "clicks": 2},
+            phash=0,
+        )
+        cache.mark_hit(click_id)
+        out_path, steps = cache.export_to_playbook("Login Flow", tmp_path / "login.yaml")
+
+    assert len(steps) == 1
+    assert steps[0]["button"] == "right"
+    assert steps[0]["clicks"] == 2
+
+    reloaded = load_playbook(out_path)
+    assert reloaded["steps"][0]["button"] == "right"
+    assert reloaded["steps"][0]["clicks"] == 2
+
+
+def test_cli_calibrate_launch_lookup_error_returns_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import pc_control.calibrator as calibrator
+    from pc_control.agent import main
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise LookupError("window not found")
+
+    monkeypatch.setattr(calibrator, "launch_calibrator", _boom)
+
+    rc = main(["calibrate", "--window", "不存在"])
+    assert rc == 2
+    assert "calibrate error" in capsys.readouterr().err.lower()
+
+
+
