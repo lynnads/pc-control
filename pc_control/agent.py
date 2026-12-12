@@ -734,11 +734,15 @@ def _configure_dashboard(engine: Any, hub: Any, server: Any, host: str) -> None:
     token = hub.token
     if host == "0.0.0.0":
         loopback = f"http://127.0.0.1:{port}/?token={token}"
-        hub.dashboard_url = loopback
-        print(f"Web dashboard (localhost): {loopback}")
         lan_ip = _lan_ip()
         if lan_ip:
-            print(f"Web dashboard (LAN):       http://{lan_ip}:{port}/?token={token}")
+            # Prefer the LAN address so phones on the same network can reach the panel.
+            hub.dashboard_url = f"http://{lan_ip}:{port}/?token={token}"
+            print(f"Web dashboard (LAN):       {hub.dashboard_url}")
+            print(f"Web dashboard (localhost): {loopback}")
+        else:
+            hub.dashboard_url = loopback
+            print(f"Web dashboard (localhost): {loopback}")
     else:
         hub.dashboard_url = f"http://{host}:{port}/?token={token}"
         print(f"Web dashboard: {hub.dashboard_url}")

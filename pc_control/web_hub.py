@@ -154,7 +154,8 @@ class WebHub:
             ratio = max_width / float(image.width)
             image = image.resize((max_width, max(1, int(image.height * ratio))), Image.LANCZOS)
         buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, format="JPEG", quality=int(quality))
+        clamped_quality = max(1, min(95, int(quality)))
+        image.convert("RGB").save(buffer, format="JPEG", quality=clamped_quality)
         return buffer.getvalue()
 
     def _refresh_frame(self, window_id: str, ctx: Any) -> None:
@@ -303,11 +304,17 @@ class WebHub:
         return {"paused": False}
 
     def trigger_stop(self) -> dict[str, Any]:
-        """Signal the engine's stop event so the run loop exits gracefully."""
+        """Signal the engine's stop event and freeze automated I/O so the run exits."""
         with self._lock:
             stop_event = self._stop_event
+            engine = self._engine
         if stop_event is not None:
             stop_event.set()
+        if engine is not None:
+            try:
+                engine.scheduler.pause_all()
+            except Exception:  # noqa: BLE001 - stopping must never raise
+                pass
         return {"stopped": bool(stop_event is not None and stop_event.is_set())}
 
     # ------------------------------------------------------------------ #

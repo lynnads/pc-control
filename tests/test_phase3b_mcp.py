@@ -137,6 +137,18 @@ def test_check_hotkey_blocks_dangerous_unless_allowed() -> None:
     permissive.check_hotkey(["alt", "f4"])
 
 
+def test_check_hotkey_blocks_ctrl_shift_esc_alias_variants() -> None:
+    engine = MCPPolicyEngine()
+    for combo in (
+        ["ctrl", "shift", "esc"],
+        ["ctrl", "shift", "escape"],  # alias must normalize to "esc"
+        ["control", "shift", "esc"],
+    ):
+        with pytest.raises(PolicyViolationError):
+            engine.check_hotkey(combo)
+    engine.check_hotkey(["ctrl", "shift", "c"])  # benign neighbour still passes
+
+
 def test_rate_limit_sliding_window() -> None:
     engine = MCPPolicyEngine(MCPPolicyConfig(max_actions_per_10s=3))
     for i in range(3):
@@ -208,8 +220,9 @@ def test_observe_screen_normalizes_boxes_and_optional_image(
     try:
         payload = runtime.observe_screen()
         first = payload["elements"][0]
-        assert first["bbox_norm"] == [50, 100, 250, 300]
-        assert first["center_norm"] == [150, 200]
+        # Normalization divides by (width - 1) / (height - 1) so the last pixel maps to 1000.
+        assert first["bbox_norm"] == [50, 101, 251, 303]
+        assert first["center_norm"] == [151, 202]
         assert "image_b64" not in payload
 
         with_image = runtime.observe_screen(include_image=True)
@@ -223,7 +236,7 @@ def test_locate_target_returns_normalized_center(monkeypatch: pytest.MonkeyPatch
     try:
         result = runtime.locate_target(query="确定")
         assert result["found"] is True
-        assert (result["nx"], result["ny"]) == (150, 200)
+        assert (result["nx"], result["ny"]) == (151, 202)
         assert controller.calls == []  # locate never clicks
         missing = runtime.locate_target(query="不存在")
         assert missing["found"] is False
@@ -369,6 +382,65 @@ def test_emergency_stop_trigger_reset_status(monkeypatch: pytest.MonkeyPatch) ->
 # --------------------------------------------------------------------------- #
 # T18 - Multi-window background jobs
 # --------------------------------------------------------------------------- #
+def test_policy_violations_are_written_to_audit_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log = tmp_path / "audit.jsonl"
+    policy = MCPPolicyEngine(MCPPolicyConfig(audit_log_path=str(log), max_actions_per_10s=2))
+    runtime, _controller = _make_runtime(monkeypatch, policy=policy)
+    try:
+        with pytest.raises(PolicyViolationError):
+            runtime.press_hotkey(["ctrl", "shift", "esc"])
+        runtime.click_normalized(100, 100)
+        runtime.click_normalized(100, 100)
+        with pytest.raises(PolicyViolationError):
+            runtime.click_normalized(100, 100)
+    finally:
+        runtime.close()
+
+    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    hotkey = [r for r in records if r["tool"] == "press_hotkey"]
+    assert hotkey and hotkey[0]["allowed"] is False
+    assert "dangerous" in hotkey[0]["reason"].lower()
+
+    rate = [r for r in records if r["tool"] == "click_normalized" and r["allowed"] is False]
+    assert rate and "rate limit" in rate[0]["reason"].lower()
+
+
+def test_type_text_with_window_resolves_hwnd_and_focus(monkeypatch: pytest.MonkeyPatch) -> None:
+    win = WindowInfo(hwnd=777, title="Notepad - 记事本", left=0, top=0, width=200, height=100)
+    img = Image.new("RGB", (_MONITOR.width, _MONITOR.height), (255, 255, 255))
+    monkeypatch.setattr(
+        "pc_control.mcp_runtime.capture_window",
+        lambda title, focus=True: (img.copy(), _MONITOR, win),
+    )
+    monkeypatch.setattr("pc_control.multi_window.focus_window", lambda hwnd: True)
+
+    runtime, controller = _make_runtime(monkeypatch)
+    captured: dict = {}
+    real_submit = runtime.scheduler.submit_sync
+
+    def _spy(priority, window_id, hwnd, action_fn, focus_before_act=True, dry_run=False):
+        captured["hwnd"] = hwnd
+        captured["focus_before_act"] = focus_before_act
+        captured["window_title"] = window_id
+        return real_submit(
+            priority, window_id, hwnd, action_fn,
+            focus_before_act=focus_before_act, dry_run=dry_run,
+        )
+
+    monkeypatch.setattr(runtime.scheduler, "submit_sync", _spy)
+    try:
+        result = runtime.type_text("hello", window="记事本")
+        assert result["ok"] is True
+        assert captured["hwnd"] == 777
+        assert captured["focus_before_act"] is True
+        assert captured["window_title"] == "Notepad - 记事本"
+        assert controller.calls[-1] == ("type_text", "hello", False)
+    finally:
+        runtime.close()
+
+
 class _FakeMetrics:
     def __init__(self) -> None:
         self.cycles = 3
@@ -408,6 +480,20 @@ def test_multi_window_start_status_stop(monkeypatch: pytest.MonkeyPatch) -> None
 
         stopped = runtime.multi_window_stop(job_id)
         assert stopped["status"] == "stopped"
+        assert runtime.multi_window_status()["jobs"] == []
+    finally:
+        runtime.close()
+
+
+def test_multi_window_start_rejects_denylisted_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "pc_control.mcp_runtime.load_multi_window_config",
+        lambda path: ({}, [WindowProfile(window_id="w1", title_pattern="Windows PowerShell")]),
+    )
+    runtime, _ = _make_runtime(monkeypatch)
+    try:
+        with pytest.raises(PolicyViolationError):
+            runtime.multi_window_start("cfg.json")
         assert runtime.multi_window_status()["jobs"] == []
     finally:
         runtime.close()

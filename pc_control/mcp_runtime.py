@@ -209,7 +209,14 @@ class MCPRuntime:
                 (time.perf_counter() - start) * 1000.0, window_title,
             )
             raise
-        self.policy.check_rate_limit()
+        try:
+            self.policy.check_rate_limit()
+        except PolicyViolationError as exc:
+            self.policy.record_audit(
+                tool_name, args, False, str(exc),
+                (time.perf_counter() - start) * 1000.0, window_title,
+            )
+            raise
 
         if self.stop_event.is_set():
             reason = "emergency_stop_active"
@@ -285,8 +292,8 @@ class MCPRuntime:
             hwnd, title = None, None
 
         elements = self._perceive(img, mon, hwnd, use_uia=use_uia, force_ocr=force_ocr)
-        width = max(1, int(mon.width))
-        height = max(1, int(mon.height))
+        width = max(1, int(mon.width) - 1)
+        height = max(1, int(mon.height) - 1)
 
         described: list[dict[str, Any]] = []
         for el in elements:
@@ -351,8 +358,8 @@ class MCPRuntime:
         else:
             raise ValueError("locate_target requires either 'query' or 'template'.")
 
-        width = max(1, int(mon.width))
-        height = max(1, int(mon.height))
+        width = max(1, int(mon.width) - 1)
+        height = max(1, int(mon.height) - 1)
         cx, cy = target.center
         return {
             "found": True,
@@ -497,6 +504,15 @@ class MCPRuntime:
     ) -> dict[str, Any]:
         """Type arbitrary text into the currently focused control."""
         self._guard_window(window)
+        hwnd: int | None = None
+        title: str | None = window
+        focus_before_act = False
+        if window:
+            _mon, hwnd, actual_title = self._monitor_only(window)
+            title = actual_title or window
+            # Re-check the real window title before focusing/activating it.
+            self.policy.check_window(actual_title)
+            focus_before_act = True
 
         def action() -> None:
             self.controller.type_text(text, press_enter=press_enter)
@@ -504,11 +520,11 @@ class MCPRuntime:
         return self._run_write(
             "type_text",
             {"text": text, "press_enter": press_enter},
-            window_title=window,
-            hwnd=None,
+            window_title=title,
+            hwnd=hwnd,
             action_fn=action,
             dry_run=dry_run,
-            focus_before_act=False,
+            focus_before_act=focus_before_act,
         )
 
     def press_hotkey(
@@ -520,7 +536,22 @@ class MCPRuntime:
         """Press a key combination (dangerous combinations are policy-guarded)."""
         self._guard_window(window)
         key_list = [str(k) for k in keys]
-        self.policy.check_hotkey(key_list)
+        hwnd: int | None = None
+        title: str | None = window
+        focus_before_act = False
+        if window:
+            _mon, hwnd, actual_title = self._monitor_only(window)
+            title = actual_title or window
+            self.policy.check_window(actual_title)
+            focus_before_act = True
+
+        try:
+            self.policy.check_hotkey(key_list)
+        except PolicyViolationError as exc:
+            self.policy.record_audit(
+                "press_hotkey", {"keys": key_list}, False, str(exc), 0.0, title
+            )
+            raise
 
         def action() -> None:
             self.controller.hotkey(*key_list)
@@ -528,11 +559,11 @@ class MCPRuntime:
         return self._run_write(
             "press_hotkey",
             {"keys": key_list},
-            window_title=window,
-            hwnd=None,
+            window_title=title,
+            hwnd=hwnd,
             action_fn=action,
             dry_run=dry_run,
-            focus_before_act=False,
+            focus_before_act=focus_before_act,
         )
 
     def scroll(
@@ -620,6 +651,26 @@ class MCPRuntime:
         if self.stop_event.is_set():
             return {"ok": False, "status": "stopped", "reason": "emergency_stop_active"}
         _meta, profiles = load_multi_window_config(config_path)
+        start = time.perf_counter()
+        # Validate every target window against the policy before any thread starts.
+        for profile in profiles:
+            pattern = getattr(profile, "title_pattern", None)
+            try:
+                self.policy.check_window(pattern)
+            except PolicyViolationError as exc:
+                self.policy.record_audit(
+                    "multi_window_start", {"config_path": config_path}, False, str(exc),
+                    (time.perf_counter() - start) * 1000.0, pattern,
+                )
+                raise
+        try:
+            self.policy.check_rate_limit()
+        except PolicyViolationError as exc:
+            self.policy.record_audit(
+                "multi_window_start", {"config_path": config_path}, False, str(exc),
+                (time.perf_counter() - start) * 1000.0, None,
+            )
+            raise
         engine = MultiWindowEngine(
             profiles=profiles,
             controller=self.controller,

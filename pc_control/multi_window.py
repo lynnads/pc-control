@@ -1668,20 +1668,34 @@ class MultiWindowEngine:
                     cur_cycle = cycles + 1
                     results = list(pool.map(lambda ctx: self._run_context_cycle(ctx, cur_cycle), self.contexts))
                     cycles += 1
-                    self.metrics.cycles = cycles
+                    # Phase 3C: refresh live metrics every cycle so the web dashboard and
+                    # MCP `multi_window_status` observe progress while the engine keeps running.
+                    self._sync_metrics(cycles)
                     if all(result == "PAUSED_VERIFY" for result in results) and self.scheduler.is_paused:
                         time.sleep(self.cycle_interval)
                     time.sleep(self.cycle_interval)
-            self.metrics.completed_io_count = self.scheduler.completed_count
-            self.metrics.io_conflict_count = self.scheduler.conflict_count
-            self.metrics.small_brain_hits = sum(ctx.small_brain_hits for ctx in self.contexts)
-            self.metrics.big_brain_calls = sum(ctx.big_brain_calls for ctx in self.contexts)
-            self.metrics.avg_perceive_ms = self._aggregate_perceive_ms()
+            self._sync_metrics(cycles)
             return self.metrics
         finally:
             # Guarantee the I/O worker thread is torn down and no waiter is left blocked,
             # even when stop_event / an exception unwinds the loop.
             self.scheduler.shutdown()
+
+    def _sync_metrics(self, cycles: int | None = None) -> None:
+        """Refresh the live `self.metrics` snapshot from the scheduler and windows."""
+        metrics = self.metrics
+        if cycles is not None:
+            metrics.cycles = int(cycles)
+        metrics.completed_io_count = self.scheduler.completed_count
+        metrics.io_conflict_count = self.scheduler.conflict_count
+        metrics.small_brain_hits = sum(ctx.small_brain_hits for ctx in self.contexts)
+        metrics.big_brain_calls = sum(ctx.big_brain_calls for ctx in self.contexts)
+        metrics.avg_perceive_ms = self._aggregate_perceive_ms()
+
+    def snapshot_metrics(self) -> EngineMetrics:
+        """Return a copy of the current live metrics without exposing the mutable object."""
+        self._sync_metrics()
+        return replace(self.metrics)
 
     def _aggregate_perceive_ms(self) -> float:
         """Arithmetic mean of every window's perception latency (milliseconds)."""

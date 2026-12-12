@@ -27,7 +27,7 @@ _DANGEROUS_HOTKEYS: tuple[frozenset[str], ...] = (
     frozenset({"win", "l"}),
     frozenset({"win", "x"}),
     frozenset({"win", "e"}),
-    frozenset({"ctrl", "shift", "escape"}),
+    frozenset({"ctrl", "shift", "esc"}),
 )
 
 _HOTKEY_ALIASES: dict[str, str] = {

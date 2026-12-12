@@ -322,6 +322,45 @@ def test_global_controls(engine: MultiWindowEngine) -> None:
     assert engine.scheduler.is_paused is False
     hub.trigger_stop()
     assert stop_event.is_set()
+    # Stop also freezes automated I/O so residual actions cannot fire.
+    assert engine.scheduler.is_paused is True
+
+
+def test_engine_metrics_update_live_during_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = MultiWindowEngine(
+        profiles=_profiles(), controller=Mock(), dry_run=False, cycle_interval=0.02
+    )
+    for ctx in eng.contexts:
+        ctx.last_monitor = _MONITOR
+
+    def _fake_cycle(ctx, cycle_idx: int = 1) -> str:
+        eng.scheduler.submit_sync(IOPriority.P2_NORMAL, ctx.window_id, None, lambda: None)
+        ctx.small_brain_hits += 1
+        return "LOCAL"
+
+    monkeypatch.setattr(eng, "_run_context_cycle", _fake_cycle)
+    hub = WebHub(token="t")
+    hub.attach_engine(eng)
+
+    stop = threading.Event()
+    worker = threading.Thread(target=eng.run, kwargs={"stop_event": stop})
+    worker.start()
+    try:
+        deadline = time.time() + 5.0
+        metrics = hub.get_status()["metrics"]
+        while time.time() < deadline:
+            metrics = hub.get_status()["metrics"]
+            if metrics["completed_io_count"] > 0 and metrics["small_brain_hits"] > 0:
+                break
+            time.sleep(0.02)
+        # Live metrics must be non-zero while the engine is still running.
+        assert worker.is_alive()
+        assert metrics["completed_io_count"] > 0
+        assert metrics["small_brain_hits"] > 0
+    finally:
+        stop.set()
+        worker.join(timeout=5.0)
+        eng.scheduler.shutdown()
 
 
 # --------------------------------------------------------------------------- #
@@ -359,6 +398,22 @@ def test_dashboard_serves_index_without_token(dashboard: dict) -> None:
     assert b"pointerdown" in body
 
 
+def test_index_html_fixes_canvas_and_auth_guard() -> None:
+    html = ws._INDEX_HTML
+    # The canvas must receive pointer events (PC mouse + phone touch).
+    assert "#zoom-canvas" in html
+    assert "pointer-events: none" not in html
+    assert "pointer-events: auto" in html
+    assert "cursor: crosshair" in html
+    # drawLine must paint directly in canvas space (no duplicated image/body offset).
+    assert "x1 + rect.left - body.left" not in html
+    assert "y1 + rect.top - body.top" not in html
+    # 401 handling pauses polling and the global status var was renamed.
+    assert "authPaused" in html
+    assert "var dashStatus" in html
+    assert "var status = null" not in html
+
+
 def test_api_status_requires_token(dashboard: dict) -> None:
     base = dashboard["base"]
     status, _, _ = _request(base + "/api/status")
@@ -389,6 +444,21 @@ def test_frame_jpeg_endpoint(dashboard: dict) -> None:
 
     status, _, _ = _request(base + "/api/windows/nope/frame.jpg", token="test-token")
     assert status == 404
+
+
+def test_frame_quality_is_clamped(dashboard: dict) -> None:
+    base = dashboard["base"]
+    # Out-of-range quality must be clamped, never rejected.
+    status, body, content_type = _request(
+        base + "/api/windows/w1/frame.jpg?som=1&quality=999", token="test-token"
+    )
+    assert status == 200
+    assert content_type == "image/jpeg"
+    assert body[:2] == b"\xff\xd8"
+
+    status, body, _ = _request(base + "/api/windows/w1/frame.jpg?quality=-5", token="test-token")
+    assert status == 200
+    assert body[:2] == b"\xff\xd8"
 
 
 def test_click_and_drag_endpoints(dashboard: dict) -> None:
@@ -589,3 +659,39 @@ def test_run_multi_without_web_port_has_no_hub(
     assert rc == 0
     assert spies["captured"]["kwargs"]["web_hub"] is None
     assert spies["calls"].get("started") is None
+
+
+def test_run_multi_zero_host_prefers_lan_ip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    spies = _patch_runtime(monkeypatch)
+    monkeypatch.setattr(agent_mod, "_lan_ip", lambda: "192.168.1.77")
+
+    def _fake_start(self):
+        # Keep the test offline: do not bind a real socket on 0.0.0.0.
+        self._httpd = None
+        return self
+
+    monkeypatch.setattr(ws.DashboardServer, "start", _fake_start)
+
+    config = _write_config(tmp_path)
+    rc = agent_mod.main(
+        [
+            "run-multi", str(config), "--web-port", "18765", "--web-token", "tok",
+            "--web-host", "0.0.0.0", "--dry-run",
+        ]
+    )
+    assert rc == 0
+    hub = spies["captured"]["kwargs"]["web_hub"]
+    assert hub.dashboard_url == "http://192.168.1.77:18765/?token=tok"
+    assert "192.168.1.77" in capsys.readouterr().out
+
+
+def test_configure_dashboard_falls_back_to_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    hub = WebHub(token="tok")
+    server = Mock(bound_port=18765)
+    engine = Mock()
+    engine.notifier = None
+    monkeypatch.setattr(agent_mod, "_lan_ip", lambda: None)
+    agent_mod._configure_dashboard(engine, hub, server, "0.0.0.0")
+    assert hub.dashboard_url == "http://127.0.0.1:18765/?token=tok"

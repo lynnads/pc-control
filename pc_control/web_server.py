@@ -294,7 +294,8 @@ _INDEX_HTML = r"""<!DOCTYPE html>
                 overflow: hidden; }
   #zoom-img { max-width: 100%; max-height: 100%; touch-action: none; user-select: none;
               -webkit-user-select: none; }
-  #zoom-canvas { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #zoom-canvas { position: absolute; left: 0; top: 0; pointer-events: auto;
+                 cursor: crosshair; touch-action: none; }
   #zoom-body { position: relative; display: flex; align-items: center; justify-content: center;
                flex: 1; overflow: hidden; }
   #zoom-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 14px;
@@ -352,6 +353,7 @@ function askToken() {
   if (t) {
     token = t;
     try { sessionStorage.setItem(TOKEN_KEY, t); } catch (e) {}
+    resumePolling();
   }
 }
 
@@ -362,7 +364,14 @@ function api(path, options) {
   if (options.body) { headers["Content-Type"] = "application/json"; }
   return fetch(path, { method: options.method || "GET", headers: headers, body: options.body })
     .then(function (resp) {
-      if (resp.status === 401) { askToken(); throw new Error("unauthorized"); }
+      if (resp.status === 401) {
+        // Stop the periodic polling so a stale token does not pop the prompt
+        // endlessly; only a fresh token (prompt / Token button) resumes it.
+        authPaused = true;
+        stopPolling();
+        askToken();
+        throw new Error("unauthorized");
+      }
       return resp;
     });
 }
@@ -373,23 +382,41 @@ function frameUrl(wid, refresh) {
     "&t=" + Date.now();
 }
 
-var status = null;
+var authPaused = false;
+var dashStatus = null;
+var pollTimer = null;
 var somOn = false;
 var zoomWid = null;
 var dragging = false;
 var startX = 0, startY = 0;
 
+function startPolling() {
+  if (pollTimer !== null) { return; }
+  pollTimer = setInterval(refreshStatus, 1500);
+}
+
+function stopPolling() {
+  if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+function resumePolling() {
+  authPaused = false;
+  refreshStatus();
+  startPolling();
+}
+
 function refreshStatus() {
+  if (authPaused) { return; }
   api("/api/status").then(function (r) { return r.json(); }).then(function (s) {
-    status = s; renderCards();
+    dashStatus = s; renderCards();
   }).catch(function () {});
 }
 
 function renderCards() {
   var root = document.getElementById("cards");
-  if (!status) { return; }
+  if (!dashStatus) { return; }
   root.innerHTML = "";
-  (status.windows || []).forEach(function (w) {
+  (dashStatus.windows || []).forEach(function (w) {
     var card = document.createElement("div");
     card.className = "card" + (w.state === "PAUSED_VERIFY" ? " alert" : "") +
       (w.state === "OFFLINE" ? " offline" : "");
@@ -412,10 +439,10 @@ function renderCards() {
     card.onclick = function () { openZoom(w.window_id); };
     root.appendChild(card);
   });
-  var m = status.metrics || {};
+  var m = dashStatus.metrics || {};
   document.getElementById("metrics").textContent =
     "cycles=" + (m.cycles || 0) + "  io=" + (m.completed_io_count || 0) +
-    "  conflicts=" + (m.io_conflict_count || 0) + "  paused=" + status.paused;
+    "  conflicts=" + (m.io_conflict_count || 0) + "  paused=" + dashStatus.paused;
 }
 
 function openZoom(wid) {
@@ -458,14 +485,12 @@ function clearCanvas() {
 function drawLine(x1, y1, x2, y2) {
   clearCanvas();
   var canvas = document.getElementById("zoom-canvas");
-  var rect = document.getElementById("zoom-img").getBoundingClientRect();
-  var body = document.getElementById("zoom-body").getBoundingClientRect();
   var ctx = canvas.getContext("2d");
   ctx.strokeStyle = "#e5534b";
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.moveTo(x1 + rect.left - body.left, y1 + rect.top - body.top);
-  ctx.lineTo(x2 + rect.left - body.left, y2 + rect.top - body.top);
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
   ctx.stroke();
 }
 
@@ -570,9 +595,8 @@ function bind() {
 }
 
 bind();
-if (!token) { askToken(); }
 refreshStatus();
-setInterval(refreshStatus, 1500);
+startPolling();
 </script>
 </body>
 </html>
