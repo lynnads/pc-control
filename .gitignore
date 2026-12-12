@@ -19,8 +19,9 @@ traces/
 flows/
 icon.png
 
-# 五开脚本运行产物：日志、探测截图、临时实验脚本（tests/_*.py 等）
+# 五开脚本运行产物：日志、探测截图、临时实验脚本（tests/_*.py、scripts/_*.py 等）
 tests/_*
+scripts/_*
 
 # IDE / OS junk
 .vscode/

@@ -6,8 +6,8 @@
 预留格空着，任何被拖进这一格（覆盖该格 ≥50%）的窗口都会被吸附到该格尺寸。
 
 用法：
-    python tests\\snap_slot.py              # 常驻监视，Ctrl+C 退出
-    python tests\\snap_slot.py --dry-run    # 只报告，不移动窗口
+    python scripts\\snap_slot.py              # 常驻监视，Ctrl+C 退出
+    python scripts\\snap_slot.py --dry-run    # 只报告，不移动窗口
 """
 from __future__ import annotations
 

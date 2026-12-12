@@ -19,6 +19,8 @@ from pc_control.vision import TextElement, hamming_distance
 _NON_CACHEABLE_ACTIONS: frozenset[str] = frozenset({"done", "wait"})
 _MAX_ANCHORS = 8
 _FAILURE_EVICTION_THRESHOLD = 3
+# Near-identical frames (Hamming distance within this bound) collapse onto one row.
+_NEAR_DUPLICATE_HAMMING = 2
 
 
 @dataclass(frozen=True)
@@ -90,6 +92,10 @@ class SkillCache:
                 fail_count INTEGER NOT NULL DEFAULT 0
             )
             """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_skills_task_role "
+            "ON skills (task_signature, window_role)"
         )
         self._conn.commit()
 
@@ -189,8 +195,43 @@ class SkillCache:
 
         anchors = _extract_anchor_texts(elements)
         phash_hex = f"{int(phash) & 0xFFFFFFFFFFFFFFFF:016x}"
+        task_sig = _normalize_task(task)
 
         with self._lock:
+            # Collapse a near-identical frame with the same action onto the existing row
+            # instead of stacking a redundant INSERT (keeps `lookup` scans small).
+            existing = self._conn.execute(
+                """
+                SELECT skill_id, phash, action_json
+                FROM skills
+                WHERE task_signature = ? AND window_role = ? AND fail_count < ?
+                """,
+                (task_sig, window_role, _FAILURE_EVICTION_THRESHOLD),
+            ).fetchall()
+            for skill_id, stored_phash, stored_action_json in existing:
+                try:
+                    if hamming_distance(phash, int(stored_phash, 16)) > _NEAR_DUPLICATE_HAMMING:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                if str(json.loads(stored_action_json).get("action", "")).strip().lower() != action:
+                    continue
+                self._conn.execute(
+                    """
+                    UPDATE skills
+                    SET phash = ?, anchor_texts = ?, action_json = ?, fail_count = 0
+                    WHERE skill_id = ?
+                    """,
+                    (
+                        phash_hex,
+                        json.dumps(list(anchors), ensure_ascii=False),
+                        json.dumps(action_json, ensure_ascii=False),
+                        int(skill_id),
+                    ),
+                )
+                self._conn.commit()
+                return int(skill_id)
+
             cursor = self._conn.execute(
                 """
                 INSERT INTO skills
@@ -199,7 +240,7 @@ class SkillCache:
                 VALUES (?, ?, ?, ?, ?, 0, 0)
                 """,
                 (
-                    _normalize_task(task),
+                    task_sig,
                     window_role,
                     phash_hex,
                     json.dumps(list(anchors), ensure_ascii=False),

@@ -634,6 +634,9 @@ class ActionRecorder:
         if self._paused or self._stop_event.is_set():
             return
         fg_title = foreground_window_title()
+        if fg_title and any(tok in fg_title.lower() for tok in self._ignore_titles):
+            print(f"[Recorder] Ignored key on excluded window: {fg_title}", flush=True)
+            return
         if self.window_title:
             if self.window_title.lower() not in fg_title.lower():
                 return

@@ -155,14 +155,31 @@ class AutomationAgent:
             self.uia = None
         if skill_cache is not None:
             self.skill_cache = skill_cache
+            self._owns_skill_cache = False
         elif self.config.skill_cache_path:
             from pc_control.skill_cache import SkillCache
 
             self.skill_cache = SkillCache(self.config.skill_cache_path)
+            self._owns_skill_cache = True
         else:
             self.skill_cache = None
+            self._owns_skill_cache = False
         self.last_timings: dict[str, float] = {}
         self._last_ocr_ran: bool = False
+
+    def close(self) -> None:
+        """Release resources this agent created itself (never an injected cache)."""
+        if self._owns_skill_cache and self.skill_cache is not None:
+            try:
+                self.skill_cache.close()
+            except Exception:  # noqa: BLE001 - closing must never raise
+                pass
+
+    def __enter__(self) -> "AutomationAgent":
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
     def _capture(self, focus_window_flag: bool = True) -> tuple[Image.Image, MonitorInfo, int | None]:
         """Capture either the configured target window or the configured monitor."""
@@ -873,31 +890,36 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"World graph load failed ({graph_path}): {exc}", file=sys.stderr)
                 world_graph = None
         skill_cache = SkillCache(cache_path) if cache_path else None
-        with FailsafeGuard(stop_key="f12") as guard:
-            controller = InputController(stop_event=guard.stop_event)
-            try:
-                vlm = VLMClient()
-            except ValueError:
-                vlm = None
-            engine = MultiWindowEngine(
-                profiles=profiles,
-                controller=controller,
-                ocr=LocalOCR(),
-                vlm=vlm,
-                dry_run=args.dry_run,
-                trace_dir=args.trace_dir,
-                max_cycles=args.max_cycles,
-                cycle_interval=cycle_interval,
-                skill_cache=skill_cache,
-                starvation_seconds=starvation_seconds,
-                world_graph=world_graph,
-            )
-            try:
-                engine.run(stop_event=guard.stop_event)
-            finally:
-                engine.scheduler.shutdown()
-                if skill_cache is not None:
-                    skill_cache.close()
+        try:
+            with FailsafeGuard(stop_key="f12") as guard:
+                controller = InputController(stop_event=guard.stop_event)
+                try:
+                    vlm = VLMClient()
+                except ValueError:
+                    vlm = None
+                engine = MultiWindowEngine(
+                    profiles=profiles,
+                    controller=controller,
+                    ocr=LocalOCR(),
+                    vlm=vlm,
+                    dry_run=args.dry_run,
+                    trace_dir=args.trace_dir,
+                    max_cycles=args.max_cycles,
+                    cycle_interval=cycle_interval,
+                    skill_cache=skill_cache,
+                    starvation_seconds=starvation_seconds,
+                    world_graph=world_graph,
+                )
+                try:
+                    engine.run(stop_event=guard.stop_event)
+                finally:
+                    engine.scheduler.shutdown()
+        except (EmergencyStopError, KeyboardInterrupt) as exc:
+            print(f"Aborted: {exc}", file=sys.stderr)
+            return 130
+        finally:
+            if skill_cache is not None:
+                skill_cache.close()
         return 0
 
     config = AgentConfig(

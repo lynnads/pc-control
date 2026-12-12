@@ -11,7 +11,12 @@ from PIL import Image, ImageDraw
 import pytest
 
 from pc_control.agent import AgentConfig, AutomationAgent
-from pc_control.controller import InputController, _INPUT, _send_unicode_char
+from pc_control.controller import (
+    EmergencyStopError,
+    InputController,
+    _INPUT,
+    _send_unicode_char,
+)
 from pc_control.screen import (
     MonitorInfo,
     WindowInfo,
@@ -20,6 +25,7 @@ from pc_control.screen import (
     normalized_to_screen,
     rank_windows,
 )
+from pc_control.skill_cache import SkillCache
 from pc_control.uia import UIAutomationDetector
 from pc_control.vision import (
     TextElement,
@@ -415,6 +421,96 @@ def test_vlm_history_omits_raw_pixel_coords() -> None:
     assert "580" not in step2_history_text
     assert "740" not in step2_history_text
     assert "DONE: ok" in history[-1]
+
+
+def test_scroll_respects_confirm_callback() -> None:
+    """`scroll` must honour the confirmation hook just like click/drag (BUG-07)."""
+    rejected = InputController(confirm_callback=lambda _desc: False)
+    with pytest.raises(EmergencyStopError):
+        rejected.scroll(-300)
+
+    seen: list[str] = []
+    accepted = InputController(confirm_callback=lambda desc: seen.append(desc) or True)
+    with (
+        patch("pc_control.controller.pyautogui.scroll") as mock_scroll,
+        patch("pc_control.controller.pyautogui.moveTo") as mock_move,
+    ):
+        accepted.scroll(-120, x=10, y=20)
+    mock_scroll.assert_called_once_with(-120)
+    mock_move.assert_called_once_with(10, 20, duration=0.08)
+    assert seen == ["scroll(-120, x=10, y=20)"]
+
+
+def test_agent_close_releases_only_owned_skill_cache(tmp_path: Path) -> None:
+    """`AutomationAgent.close()` frees an internal SQLite cache but never an injected one."""
+    # Injected cache: NOT owned -> close() must leave it untouched.
+    injected = MagicMock()
+    agent_injected = AutomationAgent(
+        controller=MagicMock(),
+        ocr=MagicMock(),
+        config=AgentConfig(use_uia=False),
+        skill_cache=injected,
+    )
+    assert agent_injected._owns_skill_cache is False
+    agent_injected.close()
+    injected.close.assert_not_called()
+
+    # Self-built cache: owned -> close() must release it exactly once.
+    agent_owned = AutomationAgent(
+        controller=MagicMock(),
+        ocr=MagicMock(),
+        config=AgentConfig(use_uia=False, skill_cache_path=str(tmp_path / "skills.db")),
+    )
+    assert agent_owned._owns_skill_cache is True
+    with patch.object(agent_owned.skill_cache, "close") as mock_close:
+        agent_owned.close()
+    mock_close.assert_called_once()
+
+    # Context-manager form closes on exit.
+    agent_ctx = AutomationAgent(
+        controller=MagicMock(),
+        ocr=MagicMock(),
+        config=AgentConfig(use_uia=False, skill_cache_path=str(tmp_path / "skills2.db")),
+    )
+    assert agent_ctx._owns_skill_cache is True
+    with patch.object(agent_ctx.skill_cache, "close") as mock_close2:
+        with agent_ctx:
+            pass
+    mock_close2.assert_called_once()
+
+
+def test_skill_cache_composite_index_and_near_duplicate_dedup(tmp_path: Path) -> None:
+    """A composite index exists and near-identical frames reuse a single row (OPT-01)."""
+    db = tmp_path / "skills.db"
+    with SkillCache(db) as cache:
+        index_names = {row[1] for row in cache._conn.execute("PRAGMA index_list('skills')")}
+        assert "idx_skills_task_role" in index_names
+
+        elements = [TextElement(1, "提交", 0.99, (0, 0, 10, 10), (5, 5))]
+        monitor = MonitorInfo(index=1, left=0, top=0, width=800, height=600)
+        decision = {"action": "click_element", "element_id": 1}
+        phash = 0xABCDEF0123456789
+
+        first = cache.record("task", phash, elements, decision, monitor, window_role="DEFAULT")
+        assert first > 0
+
+        # Same action + nearly identical frame (Hamming distance 2) -> reuse the row.
+        near = phash ^ 0b11
+        second = cache.record("task", near, elements, decision, monitor, window_role="DEFAULT")
+        assert second == first
+        assert cache._conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0] == 1
+
+        # A different action type still gets its own row.
+        third = cache.record(
+            "task",
+            near,
+            elements,
+            {"action": "click_text", "query": "下一步"},
+            monitor,
+            window_role="DEFAULT",
+        )
+        assert third != first
+        assert cache._conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0] == 2
 
 
 

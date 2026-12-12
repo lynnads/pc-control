@@ -749,3 +749,144 @@ def test_example_world_graph_loads_and_routes() -> None:
     route = graph.plan_route("zone_hub", "station_beta")
     assert route
     assert route[-1].target == "station_beta"
+
+
+# --------------------------------------------------------------------------- #
+# 13. Normalized ROI filtering (BUG-01) + per-window verify-keyword isolation (BUG-02)
+# --------------------------------------------------------------------------- #
+def test_normalized_roi_filters_out_of_region_text() -> None:
+    """A normalized ([0..1]) `roi` must be scaled to pixels before hitting `if_text`."""
+    # Direct static-method contract: normalized ROI vs absolute pixel center.
+    assert WindowContext._center_in_roi((50, 50), [0.0, 0.0, 0.5, 0.5], (400, 300)) is True
+    assert WindowContext._center_in_roi((350, 250), [0.0, 0.0, 0.5, 0.5], (400, 300)) is False
+    # A pixel-space ROI keeps working unchanged.
+    assert WindowContext._center_in_roi((50, 50), [0, 0, 200, 150], (400, 300)) is True
+    assert WindowContext._center_in_roi((350, 250), [0, 0, 200, 150], (400, 300)) is False
+
+    scheduler = PriorityIOScheduler(starvation_seconds=60.0)
+    bus = EventBus()
+    guard = ExceptionGuard(bus=bus, scheduler=scheduler)
+    controller = MagicMock()
+    ctx = WindowContext(
+        profile=WindowProfile(
+            "roi-win",
+            hwnd=11,
+            role_type="FOLLOWER",
+            mode="FAST_LOCAL",
+            local_rules=[
+                {"if_text": "确定", "action": "click", "clicks": 1, "roi": [0.0, 0.0, 0.5, 0.5]}
+            ],
+        ),
+        scheduler=scheduler,
+        bus=bus,
+        guard=guard,
+        controller=controller,
+    )
+    ctx.last_monitor = MonitorInfo(index=-1, left=0, top=0, width=400, height=300)
+    try:
+        # Element center inside the normalized ROI -> rule fires and clicks.
+        outcome = ctx.process_frame(_plate("b"), [_el(1, "确定", (50, 50))])
+        assert outcome == "LOCAL"
+        assert controller.click.call_count == 1
+
+        # Element center outside the normalized ROI -> filtered, no click.
+        clicks_before = controller.click.call_count
+        outcome = ctx.process_frame(_plate("b"), [_el(1, "确定", (350, 250))])
+        assert outcome != "LOCAL"
+        assert controller.click.call_count == clicks_before
+    finally:
+        scheduler.shutdown()
+
+
+def test_single_window_verify_keywords_are_isolated() -> None:
+    """A window's own `verify_keywords` must drive PAUSED_VERIFY without leaking to others."""
+    scheduler = PriorityIOScheduler(starvation_seconds=60.0)
+    bus = EventBus()
+    guard = ExceptionGuard(bus=bus, scheduler=scheduler)  # guard-wide default keywords
+
+    custom = WindowContext(
+        profile=WindowProfile(
+            "custom-verify",
+            hwnd=21,
+            role_type="FOLLOWER",
+            mode="FAST_LOCAL",
+            verify_keywords=["专属校验词"],
+        ),
+        scheduler=scheduler,
+        bus=bus,
+        guard=guard,
+    )
+    custom.last_monitor = MonitorInfo(index=-1, left=0, top=0, width=400, height=300)
+
+    default_win = WindowContext(
+        profile=WindowProfile(
+            "default-verify",
+            hwnd=22,
+            role_type="FOLLOWER",
+            mode="FAST_LOCAL",
+        ),
+        scheduler=scheduler,
+        bus=bus,
+        guard=guard,
+    )
+    default_win.last_monitor = MonitorInfo(index=-1, left=0, top=0, width=400, height=300)
+    try:
+        # The custom window's own keyword triggers its PAUSED_VERIFY red line.
+        assert custom.process_frame(_plate("b"), [_el(1, "专属校验词", (60, 60))]) == "PAUSED_VERIFY"
+        assert custom.state == WindowState.PAUSED_VERIFY
+        assert scheduler.is_paused is True
+
+        # The same text must NOT trigger the window that only carries the default keywords.
+        assert (
+            default_win.process_frame(_plate("b"), [_el(1, "专属校验词", (60, 60))])
+            != "PAUSED_VERIFY"
+        )
+        # A default keyword still works for the default window.
+        assert (
+            default_win.process_frame(_plate("b"), [_el(1, "安全验证", (60, 60))])
+            == "PAUSED_VERIFY"
+        )
+    finally:
+        scheduler.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# 14. LEADER restores its micro-FSM after every peer comes back online (BUG-04)
+# --------------------------------------------------------------------------- #
+def test_leader_recovers_fsm_after_all_peers_back_online() -> None:
+    scheduler = PriorityIOScheduler(starvation_seconds=60.0)
+    bus = EventBus()
+    guard = ExceptionGuard(bus=bus, scheduler=scheduler)
+    controller = MagicMock()
+    leader = WindowContext(
+        profile=WindowProfile("leader", hwnd=101, role_type="LEADER", mode="FAST_LOCAL"),
+        scheduler=scheduler,
+        bus=bus,
+        guard=guard,
+        controller=controller,
+    )
+    leader.last_monitor = MonitorInfo(index=-1, left=0, top=0, width=400, height=300)
+    try:
+        leader._offline_peers.add("follower-1")
+        assert leader.process_frame(_plate("b"), []) == "PAUSED_PEER_OFFLINE"
+        assert leader.state == WindowState.PAUSED_PEER_OFFLINE
+        assert leader.fsm.state == MicroFSM.PAUSED_PEER_OFFLINE
+
+        # Peer recovered -> next frame leaves PAUSED_PEER_OFFLINE and resets the FSM.
+        leader._offline_peers.clear()
+        assert leader.process_frame(_plate("b"), []) != "PAUSED_PEER_OFFLINE"
+        assert leader.state == WindowState.ONLINE
+        assert leader.fsm.state == MicroFSM.IDLE
+
+        # With an unfinished navigation goal, recovery restores NAVIGATING instead.
+        leader.profile.navigation_goal = {"target": "node_x"}
+        leader._navigation_done = False
+        leader._offline_peers.add("follower-2")
+        assert leader.process_frame(_plate("b"), []) == "PAUSED_PEER_OFFLINE"
+        assert leader.fsm.state == MicroFSM.PAUSED_PEER_OFFLINE
+        leader._offline_peers.clear()
+        leader.process_frame(_plate("b"), [])
+        assert leader.state == WindowState.ONLINE
+        assert leader.fsm.state == MicroFSM.NAVIGATING
+    finally:
+        scheduler.shutdown()

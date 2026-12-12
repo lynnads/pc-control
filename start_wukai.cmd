@@ -56,10 +56,10 @@ if errorlevel 1 (
 )
 
 echo === 启动预留格自动吸附监视器（独立窗口）===
-start "snap-slot" /min "%PY%" tests\snap_slot.py
+start "snap-slot" /min "%PY%" scripts\snap_slot.py
 
 echo === 五开：启动 5 个客户端 + 3+2 摆位 + 推进到登录页 ===
-"%PY%" tests\layout_real.py --count 5
+"%PY%" scripts\layout_real.py --count 5
 
 echo.
 echo === 完成。游戏窗口保留，按任意键关闭本控制台 ===

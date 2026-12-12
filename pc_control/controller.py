@@ -191,6 +191,7 @@ class InputController:
 
     def scroll(self, amount: int, x: int | None = None, y: int | None = None) -> None:
         self.check_stop()
+        self._confirm(f"scroll({amount}, x={x}, y={y})")
         if x is not None and y is not None:
             pyautogui.moveTo(x, y, duration=0.08)
         pyautogui.scroll(amount)

@@ -791,3 +791,104 @@ def test_export_and_load_playbook_utf8_bom_compatibility(tmp_path: Path) -> None
     )
     loaded_json = load_playbook(json_path)
     assert loaded_json["name"] == "中文JSON"
+
+
+def test_recorder_key_ignored_on_excluded_window(tmp_path: Path) -> None:
+    """Keys typed into an `ignore_window_titles` window must be dropped (BUG-05)."""
+    rec = ActionRecorder(
+        tmp_path / "keys.yaml",
+        use_uia=False,
+        use_ocr=False,
+        ignore_window_titles=["cmd.exe"],
+    )
+    k_a = MagicMock()
+    k_a.char = "a"
+    k_a.name = None
+
+    with patch("pc_control.recorder.foreground_window_title", return_value="C:\\Windows\\cmd.exe"):
+        rec._on_key_press(k_a)
+    assert rec._queue.empty()
+
+    # A foreground that is not excluded still records normally.
+    with patch("pc_control.recorder.foreground_window_title", return_value="记事本"):
+        rec._on_key_press(k_a)
+    ev = rec._queue.get_nowait()
+    assert isinstance(ev, KeyEvent) and ev.name == "a"
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"action": "click_ratio", "ratio": [0.5, 0.5], "window": "运行", "on_fail": "skip"},
+        {
+            "action": "drag_ratio",
+            "start_ratio": [0.5, 0.5],
+            "end_ratio": [0.5, 0.2],
+            "window": "运行",
+            "on_fail": "skip",
+        },
+        {"action": "scroll", "amount": -300, "ratio": [0.5, 0.5], "window": "运行", "on_fail": "skip"},
+        {"action": "vlm_extract", "prompt": "品名", "save_as": "name", "window": "运行", "on_fail": "skip"},
+    ],
+    ids=["click_ratio", "drag_ratio", "scroll", "vlm_extract"],
+)
+def test_ratio_and_extract_steps_skip_when_window_missing(step: dict) -> None:
+    """Ratio/scroll/vlm_extract steps must convert a missing window into on_fail: skip (BUG-06)."""
+    runner, controller = _make_runner()
+    pb = {"step_delay": 0.0, "steps": [step]}
+    with patch(
+        "pc_control.playbook.capture_window",
+        side_effect=LookupError("No visible window matching '运行'"),
+    ):
+        history = runner.run(pb)
+    assert any("SKIP: Window '运行' not found" in h for h in history)
+    controller.click.assert_not_called()
+    controller.drag.assert_not_called()
+    controller.scroll.assert_not_called()
+
+
+def test_click_template_low_texture_releases_file_handle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The low-texture probe must open the template through a context manager (BUG-06)."""
+    tpl_path = tmp_path / "blank.png"
+    Image.new("RGB", (48, 48), color=(248, 248, 248)).save(tpl_path)
+
+    closed: list[int] = []
+    real_open = Image.open
+
+    class _CtxImage:
+        """Context-manager-only wrapper: fails unless `Image.open` is used with `with`."""
+
+        def __init__(self, fp: object) -> None:
+            self._img = real_open(fp)  # type: ignore[arg-type]
+
+        def __enter__(self) -> Image.Image:
+            return self._img
+
+        def __exit__(self, *exc: object) -> bool:
+            closed.append(1)
+            self._img.close()
+            return False
+
+    monkeypatch.setattr(Image, "open", lambda fp: _CtxImage(fp))
+
+    solid_img = Image.new("RGB", (400, 300), color=(250, 250, 250))
+    mon = MonitorInfo(1, 0, 0, 400, 300)
+    win = WindowInfo(10, "微信", 0, 0, 400, 300)
+    runner, controller = _make_runner()
+    pb = {
+        "step_delay": 0.0,
+        "steps": [
+            {
+                "action": "click_template",
+                "template": str(tpl_path),
+                "window": "微信",
+                "fallback_ratio": [0.5, 0.5],
+            }
+        ],
+    }
+    with patch("pc_control.playbook.capture_window", return_value=(solid_img, mon, win)):
+        history = runner.run(pb)
+
+    assert "low-texture fallback_ratio" in history[0]
+    assert closed == [1]
+    controller.click.assert_called_once_with(200, 150, clicks=1)

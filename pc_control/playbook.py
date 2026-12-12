@@ -591,7 +591,12 @@ class PlaybookRunner:
             has_ratio = isinstance(fallback_ratio, (list, tuple)) and len(fallback_ratio) == 2
 
             tpl_path = self._resolve_template_path(template_ref)
-            if has_ratio and tpl_path.exists() and is_low_texture_image(Image.open(tpl_path)):
+            if has_ratio and tpl_path.exists():
+                with Image.open(tpl_path) as tpl_img:
+                    low_texture = is_low_texture_image(tpl_img)
+            else:
+                low_texture = False
+            if low_texture:
                 try:
                     img, monitor, _ = self._capture(window_title=window_title, focus=True)
                 except LookupError:
@@ -657,7 +662,17 @@ class PlaybookRunner:
             ratio = step.get("ratio") or [step.get("x_ratio", 0.5), step.get("y_ratio", 0.5)]
             clicks = int(step.get("clicks", 1))
             button = str(step.get("button", "left"))
-            img, monitor, _ = self._capture(window_title=window_title, focus=True)
+            try:
+                img, monitor, _ = self._capture(window_title=window_title, focus=True)
+            except LookupError:
+                self._handle_step_failure(
+                    step,
+                    f"Window {window_title!r} not found",
+                    window_title,
+                    step_label,
+                    history,
+                )
+                return
             sx, sy = _ratio_to_screen(ratio[0], ratio[1], monitor)
             self._click_at(sx, sy, clicks=clicks, button=button)
             msg = f"[{step_label}] click_ratio ({ratio[0]}, {ratio[1]}) -> ({sx}, {sy})"
@@ -694,7 +709,17 @@ class PlaybookRunner:
             sx: int | None = None
             sy: int | None = None
             if isinstance(ratio, (list, tuple)) and len(ratio) == 2:
-                _, monitor, _ = self._capture(window_title=window_title, focus=False)
+                try:
+                    _, monitor, _ = self._capture(window_title=window_title, focus=False)
+                except LookupError:
+                    self._handle_step_failure(
+                        step,
+                        f"Window {window_title!r} not found",
+                        window_title,
+                        step_label,
+                        history,
+                    )
+                    return
                 sx, sy = _ratio_to_screen(ratio[0], ratio[1], monitor)
             if not self.config.dry_run:
                 self.controller.scroll(amount, x=sx, y=sy)
@@ -706,7 +731,17 @@ class PlaybookRunner:
         if action == "drag_ratio":
             s_ratio = step.get("start_ratio", [0.5, 0.5])
             e_ratio = step.get("end_ratio", [0.5, 0.2])
-            _, monitor, _ = self._capture(window_title=window_title, focus=True)
+            try:
+                _, monitor, _ = self._capture(window_title=window_title, focus=True)
+            except LookupError:
+                self._handle_step_failure(
+                    step,
+                    f"Window {window_title!r} not found",
+                    window_title,
+                    step_label,
+                    history,
+                )
+                return
             x1, y1 = _ratio_to_screen(s_ratio[0], s_ratio[1], monitor)
             x2, y2 = _ratio_to_screen(e_ratio[0], e_ratio[1], monitor)
             if not self.config.dry_run:
@@ -889,7 +924,17 @@ class PlaybookRunner:
             save_as = str(step.get("save_as", "")).strip()
             if not prompt or not save_as:
                 raise PlaybookError(f"[{step_label}] vlm_extract requires 'prompt' and 'save_as'.")
-            img, monitor, hwnd = self._capture(window_title=window_title, focus=True)
+            try:
+                img, monitor, hwnd = self._capture(window_title=window_title, focus=True)
+            except LookupError:
+                self._handle_step_failure(
+                    step,
+                    f"Window {window_title!r} not found",
+                    window_title,
+                    step_label,
+                    history,
+                )
+                return
             elements, _ = self._perceive(img, monitor, hwnd, use_uia=use_uia, always_ocr=always_ocr)
             vlm = self._get_vlm()
             extracted = vlm.extract_text(img, prompt, elements=elements)

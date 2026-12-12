@@ -258,8 +258,8 @@ start_wukai.cmd
 
 ### 脚本与布局
 
-- [tests/layout_real.py](tests/layout_real.py)：主流程（启动 → 等待窗口 → 3×2 摆位 → 推进登录页 → 截图）。
-- [tests/snap_slot.py](tests/snap_slot.py)：常驻监视「下排正中预留格」，把拖进来的窗口自动吸附到该格尺寸。
+- [scripts/layout_real.py](scripts/layout_real.py)：主流程（启动 → 等待窗口 → 3×2 摆位 → 推进登录页 → 截图）。
+- [scripts/snap_slot.py](scripts/snap_slot.py)：常驻监视「下排正中预留格」，把拖进来的窗口自动吸附到该格尺寸。
 - 布局（外接屏）：上排 `小号-左上 / 主号 / 小号-右上`，下排 `小号-左下 / [预留格] / 小号-右下`。
 
 常用参数：`--count N`（客户端数量）、`--no-launch`（只摆位已有窗口）、`--no-login`（不推进到登录页）、`--no-shoo`（不移动启动器/补丁窗口）。
@@ -349,11 +349,12 @@ pc-control/
 │   ├── playbook.py       # YAML/JSON 混合剧本引擎（快路径、条件等待、流程控制、VLM 协同）
 │   ├── recorder.py       # 智能动作录制（UIA -> 局部 OCR -> 自动截图模板回退）
 │   └── skill_cache.py    # 经验蒸馏缓存（状态锚点 -> 归一化动作，sqlite3 持久化）
-├── tests/
+├── tests/                # 仅存放离线 pytest 单元测试
 │   ├── test_pc_control.py            # 核心离线单元测试（已 Mock 桌面与网络副作用）
 │   ├── test_phase1_mvp.py            # Phase 1 剧本录制回放测试
 │   ├── test_phase2_navigation_fsm.py # Phase 2 导航 / 状态机测试
-│   ├── test_playbook_recorder.py     # 剧本引擎与录制器测试
+│   └── test_playbook_recorder.py     # 剧本引擎与录制器测试
+├── scripts/              # 实战脚本（不参与 pytest 收集）
 │   ├── layout_real.py                # 梦幻五开：启动 + 3x2 摆位 + 推进登录页
 │   ├── snap_slot.py                  # 预留格自动吸附监视器
 │   └── layout_probe.py               # 布局探测 / 预览（tkinter 画格演示）

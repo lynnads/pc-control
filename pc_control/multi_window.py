@@ -17,7 +17,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Sequence, TypeVar
 import urllib.request
 
 from PIL import Image
@@ -505,11 +505,16 @@ class ExceptionGuard:
         image: Image.Image | None,
         elements: list[TextElement],
         now: float | None = None,
+        verify_keywords: Sequence[str] | None = None,
     ) -> WindowState | None:
-        """Inspect a frame; return a state transition or None if the window is healthy."""
+        """Inspect a frame; return a state transition or None if the window is healthy.
+
+        `verify_keywords` lets a caller (e.g. a single window profile) override the
+        guard-wide keyword set; when `None` or empty the guard's own list is used.
+        """
         current = time.monotonic() if now is None else float(now)
 
-        matched = self._match_verify_keyword(elements)
+        matched = self._match_verify_keyword(elements, verify_keywords)
         if matched is not None:
             self._trigger_verify(window_id, matched)
             return WindowState.PAUSED_VERIFY
@@ -523,10 +528,15 @@ class ExceptionGuard:
             self._black_since.pop(window_id, None)
         return None
 
-    def _match_verify_keyword(self, elements: list[TextElement]) -> str | None:
+    def _match_verify_keyword(
+        self,
+        elements: list[TextElement],
+        verify_keywords: Sequence[str] | None = None,
+    ) -> str | None:
+        keywords = verify_keywords if verify_keywords else self.verify_keywords
         for element in elements:
             text = str(element.text)
-            for keyword in self.verify_keywords:
+            for keyword in keywords:
                 if keyword and keyword in text:
                     return text
         return None
@@ -811,7 +821,9 @@ class WindowContext:
         self.last_action_summary = None
         self.last_click_local = None
         prev_state = self.state
-        status = self.guard.inspect(self.window_id, image, elements)
+        status = self.guard.inspect(
+            self.window_id, image, elements, verify_keywords=self.profile.verify_keywords
+        )
         if status == WindowState.PAUSED_VERIFY:
             self.state = WindowState.PAUSED_VERIFY
             return "PAUSED_VERIFY"
@@ -832,6 +844,21 @@ class WindowContext:
             self.state = WindowState.PAUSED_PEER_OFFLINE
             self.fsm.transition(MicroFSM.PAUSED_PEER_OFFLINE)
             return "PAUSED_PEER_OFFLINE"
+
+        # LEADER recovery: all peers are back online -> leave PAUSED_PEER_OFFLINE and
+        # restore the micro-FSM so it no longer lingers in the paused state.
+        if (
+            self.profile.role_type == "LEADER"
+            and self.profile.pause_on_peer_offline
+            and not self._offline_peers
+            and self.fsm.state == MicroFSM.PAUSED_PEER_OFFLINE
+        ):
+            self.state = WindowState.ONLINE
+            self.fsm.transition(
+                MicroFSM.NAVIGATING
+                if (self.profile.navigation_goal and not self._navigation_done)
+                else MicroFSM.IDLE
+            )
 
         if not analyze or image is None:
             return "IDLE"
@@ -936,7 +963,7 @@ class WindowContext:
             candidates = elements
             if roi:
                 candidates = [
-                    el for el in elements if self._center_in_roi(el.center, roi)
+                    el for el in elements if self._center_in_roi(el.center, roi, image.size)
                 ]
             if find_text_matches(candidates, str(rule["if_text"])):
                 return True
@@ -959,11 +986,24 @@ class WindowContext:
         return False
 
     @staticmethod
-    def _center_in_roi(center: tuple[int, int], roi: Any) -> bool:
+    def _center_in_roi(
+        center: tuple[int, int],
+        roi: Any,
+        image_size: tuple[int, int] | None = None,
+    ) -> bool:
         try:
             rx1, ry1, rx2, ry2 = (float(v) for v in roi)
         except (TypeError, ValueError):
             return True
+        # A normalized ROI (all values in [0, 1]) must be scaled to pixels before
+        # comparing against the absolute element center coordinates.
+        if (
+            image_size is not None
+            and all(0.0 <= v <= 1.0 for v in (rx1, ry1, rx2, ry2))
+        ):
+            width, height = image_size
+            rx1, rx2 = rx1 * width, rx2 * width
+            ry1, ry2 = ry1 * height, ry2 * height
         return rx1 <= center[0] <= rx2 and ry1 <= center[1] <= ry2
 
     def _drain_inbox(self, elements: list[TextElement], now: float) -> bool:
@@ -1273,7 +1313,9 @@ class WindowContext:
                 roi = rule.get("roi")
                 candidates = elements
                 if roi:
-                    candidates = [el for el in elements if self._center_in_roi(el.center, roi)]
+                    candidates = [
+                        el for el in elements if self._center_in_roi(el.center, roi, image.size)
+                    ]
                 matches = find_text_matches(candidates, str(rule["if_text"]))
                 if matches:
                     action = self._rule_action(matches[0], rule)

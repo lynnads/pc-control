@@ -14,10 +14,10 @@
 所以先把窗口挪到外接屏，再按落地后的实际尺寸算网格。
 
 用法：
-    python tests\\layout_real.py                    # 启动 5 个并摆位 + 截图
-    python tests\\layout_real.py --count 3
-    python tests\\layout_real.py --no-launch        # 只摆位已存在的窗口
-    python tests\\layout_real.py --no-launch --no-shoo   # 只摆位，且不碰启动器窗口
+    python scripts\\layout_real.py                    # 启动 5 个并摆位 + 截图
+    python scripts\\layout_real.py --count 3
+    python scripts\\layout_real.py --no-launch        # 只摆位已存在的窗口
+    python scripts\\layout_real.py --no-launch --no-shoo   # 只摆位，且不碰启动器窗口
 
 环境变量（换电脑时无需改代码）：
     PC_CONTROL_GAME_DIR  梦幻西游安装目录，默认 D:\\soft\\梦幻
