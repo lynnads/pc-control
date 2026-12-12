@@ -4,6 +4,7 @@
 在同一进程内做 DPI 感知、摆窗与截图，避免跨进程 DPI 坐标系不一致。
 """
 import ctypes
+import os
 import sys
 import tkinter as tk
 from ctypes import wintypes
@@ -17,7 +18,7 @@ enable_dpi_awareness()
 
 import mss  # noqa: E402
 
-MONITOR_INDEX = 2      # 0=全部, 1=主屏, 2=外接屏
+MONITOR_INDEX = int(os.environ.get("PC_CONTROL_MONITOR", "2"))  # 0=全部,1=主屏,2=外接屏
 SIDE_W_RATIO = 0.28    # 左右两侧小号列宽度占屏宽（主号 = 中间余下）
 OUT = Path(__file__).resolve().parent / "_probe_ext.png"
 
@@ -32,6 +33,19 @@ class _RECT(ctypes.Structure):
 class _MONITORINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", _RECT),
                 ("rcWork", _RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def _resolve_monitor_index(monitors: list, monitor_index: int) -> int:
+    """把显示器序号钳制到合法 mss 下标，越界时安全回退到主屏（不抛 IndexError）。"""
+    if 1 <= monitor_index < len(monitors):
+        return monitor_index
+    fallback = 1 if len(monitors) > 1 else 0
+    available = ", ".join(
+        f"#{i}({m['width']}x{m['height']})" for i, m in enumerate(monitors)
+    )
+    print(f"显示器序号 {monitor_index} 越界，可用显示器：{available}；回退到 #{fallback}。",
+          flush=True)
+    return fallback
 
 
 def _work_area_at(x: int, y: int) -> tuple[_RECT, _RECT]:
@@ -58,7 +72,8 @@ def _make_window(parent: tk.Tk, title: str, text: str, x: int, y: int,
 
 def main() -> None:
     with mss.MSS() as sct:
-        mon = sct.monitors[MONITOR_INDEX]
+        idx = _resolve_monitor_index(sct.monitors, MONITOR_INDEX)
+        mon = sct.monitors[idx]
     left, top, width, height = mon["left"], mon["top"], mon["width"], mon["height"]
 
     mon_rect, work_rect = _work_area_at(left + 10, top + 10)
@@ -99,7 +114,7 @@ def main() -> None:
                  x, y, w - PAD_X, h - PAD_Y, "#221b33", "#b8f", 44)
 
     def shot() -> None:
-        img, info = capture_screen(MONITOR_INDEX)
+        img, info = capture_screen(idx)
         img.save(OUT)
         print(f"captured {info.width}x{info.height} -> {OUT}", flush=True)
 

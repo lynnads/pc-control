@@ -100,6 +100,74 @@ class _MONITORINFO(ctypes.Structure):
                 ("rcWork", _RECT), ("dwFlags", wintypes.DWORD)]
 
 
+_WIN32_SIGNATURES_READY = False
+_MONITOR_FALLBACK_WARNED = False
+
+
+def _configure_win32_signatures() -> None:
+    """一次性为用到的 Win32 API 声明 64 位安全的 argtypes / restype。
+
+    未声明时 ctypes 会把 Python int 按 32 位 c_int 传入，导致 64 位 HWND / HMONITOR
+    句柄被截断（HWND_TOPMOST = -1 / HWND_NOTOPMOST = -2 也会错位）。
+    """
+    global _WIN32_SIGNATURES_READY
+    if _WIN32_SIGNATURES_READY:
+        return
+    user32 = ctypes.windll.user32
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.c_void_p]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    _WIN32_SIGNATURES_READY = True
+
+
+def _resolve_monitor_index(monitors: list, monitor_index: int) -> int:
+    """把显示器序号钳制到合法 mss 下标，越界时安全回退到主屏（不抛 IndexError）。"""
+    if 1 <= monitor_index < len(monitors):
+        return monitor_index
+    fallback = 1 if len(monitors) > 1 else 0
+    global _MONITOR_FALLBACK_WARNED
+    if not _MONITOR_FALLBACK_WARNED:
+        available = ", ".join(
+            f"#{i}({m['width']}x{m['height']})" for i, m in enumerate(monitors)
+        )
+        print(f"显示器序号 {monitor_index} 越界，可用显示器：{available}；"
+              f"回退到 #{fallback}。", flush=True)
+        _MONITOR_FALLBACK_WARNED = True
+    return fallback
+
+
+def _resolve_monitor(sct, monitor_index: int) -> dict:
+    """返回 mss 显示器字典；越界时按主屏回退。"""
+    return dict(sct.monitors[_resolve_monitor_index(sct.monitors, monitor_index)])
+
+
+def _safe_monitor_index() -> int:
+    """把 PC_CONTROL_MONITOR 解析为合法 mss 下标（供 capture_screen 使用）。"""
+    import mss
+
+    with mss.MSS() as sct:
+        return _resolve_monitor_index(sct.monitors, MONITOR_INDEX)
+
+
+_configure_win32_signatures()
+
+
 def launch_client(path: Path, workdir: Path) -> str:
     """用 WMI 创建进程启动一个客户端实例。
 
@@ -225,7 +293,7 @@ def compute_spots(cw: int, ch: int) -> dict[str, tuple[int, int, int, int]]:
     import mss
 
     with mss.MSS() as sct:
-        mon = sct.monitors[MONITOR_INDEX]
+        mon = _resolve_monitor(sct, MONITOR_INDEX)
     left, top, width, height = mon["left"], mon["top"], mon["width"], mon["height"]
 
     work = _work_area_at(left + 10, top + 10)
@@ -321,19 +389,24 @@ def _advance_to_login(hwnds: list[int], rounds: int = 8,
 
 
 def _monitor_rect() -> dict:
-    """返回外接屏的像素矩形（mss 坐标系）。"""
+    """返回外接屏的像素矩形（mss 坐标系）；序号越界时回退到主屏。"""
     import mss
 
     with mss.MSS() as sct:
-        return dict(sct.monitors[MONITOR_INDEX])
+        return _resolve_monitor(sct, MONITOR_INDEX)
 
 
 def _shoo_patchers() -> None:
-    """把仍在主屏上的启动器 / 补丁窗口挪到外接屏，避免五开时在主屏堆叠。"""
+    """把仍在主屏上的启动器 / 补丁窗口挪到外接屏，避免五开时在主屏堆叠。
+
+    判定用「窗口是否落在目标显示器水平范围之外」：目标屏可能位于主屏左侧
+    （left 为负），此时窗口 left 为正数并不代表它在目标屏上，必须用区间判断。
+    """
     mon = _monitor_rect()
+    right = mon["left"] + mon["width"]
     for key in PATCHER_TITLE_KEYS:
         for win in find_windows(key):
-            if win.is_minimized or win.left >= mon["left"]:
+            if win.is_minimized or mon["left"] <= win.left < right:
                 continue
             _place(win.hwnd, mon["left"] + 10, mon["top"] + 10, win.width, win.height)
 
@@ -438,105 +511,111 @@ def main() -> None:
     args = ap.parse_args()
 
     _logf = open(LOG, "w", encoding="utf-8")
+    _orig_stdout = sys.stdout
     sys.stdout = _Tee(sys.stdout, _logf)
+    try:
+        if not args.no_launch and not LAUNCHER.exists():
+            print(f"未找到游戏启动器：{LAUNCHER}\n"
+                  f"请设置环境变量 PC_CONTROL_GAME_DIR 指向梦幻西游安装目录后重试。",
+                  flush=True)
+            return
 
-    if not args.no_launch and not LAUNCHER.exists():
-        print(f"未找到游戏启动器：{LAUNCHER}\n"
-              f"请设置环境变量 PC_CONTROL_GAME_DIR 指向梦幻西游安装目录后重试。",
-              flush=True)
-        return
-
-    if not args.no_kill:
-        _kill_existing()
-        time.sleep(2)
-
-    if not args.no_launch:
-        elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
-        print(f"启动 {args.count} 个客户端（WMI，脱离本终端 Job）：{LAUNCHER}"
-              f"（提权={elevated}）", flush=True)
-        for i in range(args.count):
-            how = launch_client(LAUNCHER, GAME_DIR)
-            print(f"  已发起第 {i + 1} 个（{how}）", flush=True)
+        # --no-launch 只摆位已有窗口，绝不能顺手杀掉用户已开的游戏进程。
+        if not args.no_launch and not args.no_kill:
+            _kill_existing()
             time.sleep(2)
-        print("等待启动器窗口出现……", flush=True)
-        launchers = _wait_launchers(args.count)
-        print(f"启动器窗口 {len(launchers)}/{args.count}，逐个点击『进入游戏』……", flush=True)
-        print(f"已触发进入游戏 {_enter_game(launchers)} 个", flush=True)
 
-    print("等待游戏登录窗口出现（首次启动含补丁更新，约需 1-2 分钟）……", flush=True)
-    hwnds = _wait_game(args.count, timeout=300, shoo=not args.no_shoo)
-    if not hwnds:
-        print("未发现任何游戏窗口，退出。", flush=True)
-        return
-    if len(hwnds) < args.count:
-        print(f"仅发现 {len(hwnds)}/{args.count} 个游戏窗口，按现有窗口布局。", flush=True)
+        if not args.no_launch:
+            elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())
+            print(f"启动 {args.count} 个客户端（WMI，脱离本终端 Job）：{LAUNCHER}"
+                  f"（提权={elevated}）", flush=True)
+            for i in range(args.count):
+                how = launch_client(LAUNCHER, GAME_DIR)
+                print(f"  已发起第 {i + 1} 个（{how}）", flush=True)
+                time.sleep(2)
+            print("等待启动器窗口出现……", flush=True)
+            launchers = _wait_launchers(args.count)
+            print(f"启动器窗口 {len(launchers)}/{args.count}，逐个点击『进入游戏』……", flush=True)
+            print(f"已触发进入游戏 {_enter_game(launchers)} 个", flush=True)
 
-    # 登录窗口出现后再确认句柄集合稳定，避免摆到随后被替换的窗口上。
-    if not args.no_settle:
-        print("等待登录窗口稳定……", flush=True)
-        stable = _wait_stable(len(hwnds), timeout=60)
-        if stable:
-            hwnds = stable
-        if args.settle > 0:
-            time.sleep(args.settle)
+        print("等待游戏登录窗口出现（首次启动含补丁更新，约需 1-2 分钟）……", flush=True)
+        hwnds = _wait_game(args.count, timeout=300, shoo=not args.no_shoo)
+        if not hwnds:
+            print("未发现任何游戏窗口，退出。", flush=True)
+            return
+        if len(hwnds) < args.count:
+            print(f"仅发现 {len(hwnds)}/{args.count} 个游戏窗口，按现有窗口布局。", flush=True)
 
-    # 先把窗口整体挪到外接屏，再按「落地后」的实际尺寸算网格，
-    # 避免跨 DPI 显示器时窗口尺寸被系统重算导致格子对不上。
-    _rough_to_monitor(hwnds)
+        # 登录窗口出现后再确认句柄集合稳定，避免摆到随后被替换的窗口上。
+        if not args.no_settle:
+            print("等待登录窗口稳定……", flush=True)
+            stable = _wait_stable(len(hwnds), timeout=60)
+            if stable:
+                hwnds = stable
+            if args.settle > 0:
+                time.sleep(args.settle)
 
-    order = ["小号-左上", "主号", "小号-右上", "小号-左下", "小号-右下"]
+        # 先把窗口整体挪到外接屏，再按「落地后」的实际尺寸算网格，
+        # 避免跨 DPI 显示器时窗口尺寸被系统重算导致格子对不上。
+        _rough_to_monitor(hwnds)
 
-    def _matches(got: tuple[int, int, int, int],
-                 tgt: tuple[int, int, int, int]) -> bool:
-        return all(abs(a - b) <= 2 for a, b in zip(got, tgt))
+        order = ["小号-左上", "主号", "小号-右上", "小号-左下", "小号-右下"]
 
-    # 摆位后校验；若游戏把窗口挪回原位或改了尺寸，重新量尺寸后重试。
-    for attempt in range(1, 4):
-        cw, ch = _measure_size()
-        spots = compute_spots(cw, ch)
-        pool = list(hwnds)
-        for name in order:
-            if not pool:
+        def _matches(got: tuple[int, int, int, int],
+                     tgt: tuple[int, int, int, int]) -> bool:
+            return all(abs(a - b) <= 2 for a, b in zip(got, tgt))
+
+        # 摆位后校验；若游戏把窗口挪回原位或改了尺寸，重新量尺寸后重试。
+        for attempt in range(1, 4):
+            cw, ch = _measure_size()
+            spots = compute_spots(cw, ch)
+            pool = list(hwnds)
+            for name in order:
+                if not pool:
+                    break
+                hwnd = pool.pop(0)
+                x, y, w, h = spots[name]
+                _place(hwnd, x, y, w, h)
+                print(f"  {name}: hwnd={hwnd} -> +{x}+{y} {w}x{h}", flush=True)
+                time.sleep(0.6)
+            time.sleep(2)
+            actual = {w.hwnd: (w.left, w.top, w.width, w.height)
+                      for w in find_windows(TITLE_KEY)}
+            ok = True
+            for idx, name in enumerate(order):
+                if idx >= len(hwnds):
+                    break
+                tgt = spots[name]
+                got = actual.get(hwnds[idx])
+                if got is None or not _matches(got, tgt):
+                    ok = False
+                    print(f"  校验失败 {name}: 期望 {tgt} 实际 {got}", flush=True)
+            if ok:
+                print(f"摆位校验通过（第 {attempt} 次）", flush=True)
                 break
-            hwnd = pool.pop(0)
-            x, y, w, h = spots[name]
-            _place(hwnd, x, y, w, h)
-            print(f"  {name}: hwnd={hwnd} -> +{x}+{y} {w}x{h}", flush=True)
-            time.sleep(0.6)
-        time.sleep(2)
-        actual = {w.hwnd: (w.left, w.top, w.width, w.height)
-                  for w in find_windows(TITLE_KEY)}
-        ok = True
-        for idx, name in enumerate(order):
-            if idx >= len(hwnds):
-                break
-            tgt = spots[name]
-            got = actual.get(hwnds[idx])
-            if got is None or not _matches(got, tgt):
-                ok = False
-                print(f"  校验失败 {name}: 期望 {tgt} 实际 {got}", flush=True)
-        if ok:
-            print(f"摆位校验通过（第 {attempt} 次）", flush=True)
-            break
-        print(f"第 {attempt} 次摆位未保持，重新扫描窗口后重试……", flush=True)
-        time.sleep(3)
-        refresh = sorted(w.hwnd for w in find_windows(TITLE_KEY))
-        if refresh:
-            hwnds = refresh[:args.count]
+            print(f"第 {attempt} 次摆位未保持，重新扫描窗口后重试……", flush=True)
+            time.sleep(3)
+            refresh = sorted(w.hwnd for w in find_windows(TITLE_KEY))
+            if refresh:
+                hwnds = refresh[:args.count]
 
-    time.sleep(1)
-    print("摆位后窗口位置：", flush=True)
-    for win in find_windows(TITLE_KEY):
-        print(f"  hwnd={win.hwnd} +{win.left}+{win.top} {win.width}x{win.height}", flush=True)
+        time.sleep(1)
+        print("摆位后窗口位置：", flush=True)
+        for win in find_windows(TITLE_KEY):
+            print(f"  hwnd={win.hwnd} +{win.left}+{win.top} {win.width}x{win.height}", flush=True)
 
-    if not args.no_login:
-        print("推进到登录页（点掉公告页『下一步』）……", flush=True)
-        n = _advance_to_login(hwnds)
-        print(f"已推进 {n}/{len(hwnds)} 个窗口到登录页", flush=True)
+        if not args.no_login:
+            print("推进到登录页（点掉公告页『下一步』）……", flush=True)
+            n = _advance_to_login(hwnds)
+            print(f"已推进 {n}/{len(hwnds)} 个窗口到登录页", flush=True)
 
-    img, info = capture_screen(MONITOR_INDEX)
-    img.save(OUT)
-    print(f"captured {info.width}x{info.height} -> {OUT}", flush=True)
+        img, info = capture_screen(_safe_monitor_index())
+        img.save(OUT)
+        print(f"captured {info.width}x{info.height} -> {OUT}", flush=True)
+    finally:
+        sys.stdout = _orig_stdout
+        _logf.flush()
+        _logf.close()
 
 
 if __name__ == "__main__":
