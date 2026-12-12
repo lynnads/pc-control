@@ -218,6 +218,54 @@ pc-control play flows/my_task.yaml --var greeting="早安" --from-step 3 --vlm-f
 
 ---
 
+## 梦幻西游五开一键启动（`start_wukai.cmd`）
+
+面向梦幻西游「五开」的开箱即用脚本：**启动 5 个客户端 → 按 3×2 网格摆到外接屏 → 自动点掉公告页「下一步」进入登录页**，并将被拖进「下排正中预留格」的任意窗口自动吸附铺满该格。
+
+### 前置条件
+
+- Windows 10 / 11；
+- Python 3.10+（安装时务必勾选 **Add Python to PATH**，或安装官方 `py` 启动器）；
+- 梦幻西游客户端已安装；
+- 建议接入一台外接显示器（默认摆到 2 号屏）；
+- **必须以管理员身份运行**：游戏是管理员权限进程，受 Windows UIPI 限制，普通权限终端无法向其注入键鼠（表现为「鼠标能移动、点击却无反应」）。`start_wukai.cmd` 会自动请求提权。
+
+### 使用
+
+```powershell
+git clone https://github.com/lynnads/pc-control.git
+cd pc-control
+```
+
+然后**直接双击 [start_wukai.cmd](start_wukai.cmd)** 即可（首次运行会自动执行 `pip install -r requirements.txt` 安装依赖）。
+
+### 可选环境变量
+
+不设置则用默认值，因此**换电脑通常无需改任何代码**：
+
+| 变量名 | 默认值 | 说明 |
+|---|---|---|
+| `PC_CONTROL_GAME_DIR` | `D:\soft\梦幻` | 梦幻西游安装目录（脚本识别的启动器为 `<该目录>\my.exe`） |
+| `PC_CONTROL_MONITOR` | `2` | 目标显示器序号（mss 语义：`1`=主屏，`2`=外接屏，`0`=全部） |
+
+例如游戏装在 `E:\Games\梦幻`、外接屏是 3 号屏的电脑：
+
+```cmd
+set PC_CONTROL_GAME_DIR=E:\Games\梦幻
+set PC_CONTROL_MONITOR=3
+start_wukai.cmd
+```
+
+### 脚本与布局
+
+- [tests/layout_real.py](tests/layout_real.py)：主流程（启动 → 等待窗口 → 3×2 摆位 → 推进登录页 → 截图）。
+- [tests/snap_slot.py](tests/snap_slot.py)：常驻监视「下排正中预留格」，把拖进来的窗口自动吸附到该格尺寸。
+- 布局（外接屏）：上排 `小号-左上 / 主号 / 小号-右上`，下排 `小号-左下 / [预留格] / 小号-右下`。
+
+常用参数：`--count N`（客户端数量）、`--no-launch`（只摆位已有窗口）、`--no-login`（不推进到登录页）、`--no-shoo`（不移动启动器/补丁窗口）。
+
+---
+
 ## Python API 示例
 
 ### 1. 基础鼠标与中文/Emoji 键盘输入
@@ -290,20 +338,36 @@ with FailsafeGuard(stop_key=config.stop_key) as guard:
 pc-control/
 ├── pc_control/
 │   ├── __init__.py       # 包版本信息
-│   ├── agent.py          # Observe-Think-Act-Verify 主循环与 CLI 入口
+│   ├── agent.py          # Observe -> Locate/Think -> Act -> Verify 主循环与 CLI 入口
 │   ├── controller.py     # Win32 SendInput / PyAutoGUI 输入控制、剪贴板恢复、F12 急停
 │   ├── screen.py         # DPI 感知、多屏/DWM 窗口截图、窗口优先级排序、帧差计算
-│   ├── uia.py            # Windows UI Automation 限时广度遍历与 Value 读取
-│   └── vision.py         # RapidOCR 封装、OpenCV 模板匹配、UIA/OCR 融合、SoM 绘图与 VLM 客户端
+│   ├── uia.py            # Windows UI Automation 交互控件树探测
+│   ├── vision.py         # RapidOCR / OpenCV 模板匹配 / UIA+OCR 融合 / SoM 绘图 / VLM 客户端
+│   ├── fsm.py            # 确定性微状态机、滑窗动作记忆、遮挡重试
+│   ├── navigation.py     # 多级空间拓扑路由与尺度映射闭环导航
+│   ├── multi_window.py   # 多窗并发编排内核（防饥饿的全局优先级 I/O 调度）
+│   ├── playbook.py       # YAML/JSON 混合剧本引擎（快路径、条件等待、流程控制、VLM 协同）
+│   ├── recorder.py       # 智能动作录制（UIA -> 局部 OCR -> 自动截图模板回退）
+│   └── skill_cache.py    # 经验蒸馏缓存（状态锚点 -> 归一化动作，sqlite3 持久化）
 ├── tests/
-│   └── test_pc_control.py  # 全部离线单元测试（已 Mock 桌面与网络副作用）
+│   ├── test_pc_control.py            # 核心离线单元测试（已 Mock 桌面与网络副作用）
+│   ├── test_phase1_mvp.py            # Phase 1 剧本录制回放测试
+│   ├── test_phase2_navigation_fsm.py # Phase 2 导航 / 状态机测试
+│   ├── test_playbook_recorder.py     # 剧本引擎与录制器测试
+│   ├── layout_real.py                # 梦幻五开：启动 + 3x2 摆位 + 推进登录页
+│   ├── snap_slot.py                  # 预留格自动吸附监视器
+│   └── layout_probe.py               # 布局探测 / 预览（tkinter 画格演示）
+├── examples/             # 示例剧本、多窗配置、示例脚本
+├── docs/                 # Phase 1 / Phase 2 开发规范
 ├── .env.example          # VLM 环境变量模板
 ├── .gitignore
+├── AGENTS.md             # 双 IDE 协作规则（Planner / Executor）
 ├── LICENSE               # MIT License
 ├── pyproject.toml        # 打包配置与 `pc-control` CLI 入口
 ├── requirements.txt      # 运行与测试依赖清单
 ├── run-flow.bat          # 一键交互式剧本工作台启动器（双击运行）
 ├── run-flow.ps1          # 剧本录制 / 查看 / 回放 / 循环 / Dry-run 交互脚本
+├── start_wukai.cmd       # 梦幻五开一键启动（自提权 + 首次自动装依赖）
 └── README.md             # 项目说明文档
 ```
 
