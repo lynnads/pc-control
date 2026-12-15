@@ -281,6 +281,127 @@ Rules:
 - Return `done` as soon as the goal is visibly achieved on screen.
 """
 
+_TEXT_ONLY_SYSTEM_PROMPT = """You are a Windows desktop GUI automation agent running in text-only perception mode (no screenshot image is attached).
+You will receive a list of UIA/OCR elements detected on the current screen, each with its `[id]`, control type, text, and normalized position `@(nx=0..1000, ny=0..1000)`.
+Choose ONE next action and respond with a single valid JSON object ONLY (no markdown fences).
+
+Supported actions:
+1. {"action": "click_element", "element_id": <int>, "button": "left"|"right", "clicks": 1|2, "reason": "..."}
+2. {"action": "click", "nx": <0..1000>, "ny": <0..1000>, "button": "left"|"right", "clicks": 1|2, "reason": "..."}
+3. {"action": "type_text", "text": "<string>", "press_enter": true|false, "reason": "..."}
+4. {"action": "hotkey", "keys": ["ctrl", "c"], "reason": "..."}
+5. {"action": "scroll", "nx": <0..1000>, "ny": <0..1000>, "amount": <int>, "reason": "..."}
+6. {"action": "drag", "start_nx": <0..1000>, "start_ny": <0..1000>, "end_nx": <0..1000>, "end_ny": <0..1000>, "reason": "..."}
+7. {"action": "wait", "seconds": <float>, "reason": "..."}
+8. {"action": "done", "summary": "<string>"}
+
+Rules:
+- ALWAYS prefer `click_element` with the matching `[id]` from "Detected UI & OCR elements".
+- Use each element's normalized `@(nx, ny)` coordinates only to disambiguate spatial layout or estimate nearby clickable coordinates when no exact `[id]` exists.
+- To double-click a folder or item, use `click_element` with `"clicks": 2`.
+- Return `done` as soon as the detected elements and history show the goal is achieved.
+"""
+
+
+def _parse_optional_bool(raw: str | None) -> bool | None:
+    """Parse an optional boolean environment string; return None when unset or unrecognized."""
+    if raw is None:
+        return None
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "on"}:
+        return True
+    if val in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
+DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
+
+
+def _looks_like_deepseek(model: str, base_url: str | None) -> bool:
+    """Return True when the configured model or endpoint targets DeepSeek."""
+    m = model.strip().lower()
+    u = (base_url or "").strip().lower()
+    return "deepseek" in m or "api.deepseek.com" in u
+
+
+def _is_deepseek_endpoint(base_url: str | None) -> bool:
+    """Return True when the base URL targets the official DeepSeek API."""
+    return "api.deepseek.com" in (base_url or "").strip().lower()
+
+
+def _is_deepseek_flash_model(model: str) -> bool:
+    """Detect DeepSeek V4.1 Flash family (deepseek-flash / DeepSeek-V4.1-Flash-1214),
+    the DeepSeek model family with native image input (Computer Use / CUA) support."""
+    base = model.strip().lower().rsplit("/", 1)[-1]
+    return "deepseek" in base and "flash" in base
+
+
+def _is_deepseek_vision_model(model: str, base_url: str | None = None) -> bool:
+    """Detect DeepSeek models that accept image input (vision / Computer Use)."""
+    base = model.strip().lower().rsplit("/", 1)[-1]
+    if "vl" in base or "vision" in base:
+        return True
+    if "flash" in base and ("deepseek" in base or _is_deepseek_endpoint(base_url)):
+        return True
+    return False
+
+
+def _is_text_only_model(model: str, base_url: str | None) -> bool:
+    """Detect models/endpoints that only accept text messages (no image_url blocks).
+
+    DeepSeek V4.1 Flash (``deepseek-flash`` and later) accepts screenshots and is the
+    Computer Use model, so it must NOT be forced into text-only mode. Legacy DeepSeek
+    text models (``deepseek-reasoner`` / ``deepseek-chat`` / ``deepseek-v4-pro``) and
+    their aliases remain text-only unless PC_CONTROL_TEXT_ONLY overrides it.
+    """
+    if _is_deepseek_vision_model(model, base_url):
+        return False
+    m = model.strip().lower()
+    u = (base_url or "").strip().lower()
+    if "api.deepseek.com" in u:
+        return True
+    if "deepseek" in m:
+        return True
+    return False
+
+
+def _is_reasoning_model(model: str) -> bool:
+    """Detect models that emit reasoning_content / run in thinking mode."""
+    m = model.strip().lower()
+    if "reasoner" in m or re.search(r"(?:^|[-_/])r1(?:$|[-_/])", m) or "thinking" in m:
+        return True
+    return _is_deepseek_flash_model(m)
+
+
+def _extract_message_text(message: Any) -> str:
+    """Extract assistant text from message.content, falling back to reasoning_content if empty."""
+    content = (getattr(message, "content", None) or "").strip()
+    if content:
+        return content
+    return (getattr(message, "reasoning_content", None) or "").strip()
+
+
+def _format_elements_summary(
+    elements: list[TextElement],
+    monitor: MonitorInfo,
+    include_coords: bool,
+) -> str:
+    """Format UIA/OCR elements for prompt consumption, optionally adding normalized coordinates."""
+    if not elements:
+        return "(No UI/OCR elements detected)"
+    lines: list[str] = []
+    mw = max(1, monitor.width)
+    mh = max(1, monitor.height)
+    for el in elements[:160]:
+        base = f"[{el.index}] ({el.control_type}) {el.text}"
+        if include_coords:
+            nx = max(0, min(1000, int(round(el.center[0] * 1000.0 / mw))))
+            ny = max(0, min(1000, int(round(el.center[1] * 1000.0 / mh))))
+            base = f"{base} @(nx={nx}, ny={ny})"
+        lines.append(base)
+    return "\n".join(lines)
+
 
 def _extract_json(raw: str) -> dict[str, Any]:
     """Parse JSON from model output, stripping optional markdown code fences."""
@@ -296,7 +417,7 @@ def _extract_json(raw: str) -> dict[str, Any]:
 
 
 class VLMClient:
-    """OpenAI-compatible Vision-Language Model client for screen understanding."""
+    """OpenAI-compatible Vision-Language (or text-only LLM) client for screen understanding."""
 
     def __init__(
         self,
@@ -305,11 +426,37 @@ class VLMClient:
         model: str | None = None,
         image_max_width: int | None = None,
         image_quality: int = 75,
+        text_only: bool | None = None,
     ) -> None:
-        resolved_key = api_key or os.getenv("PC_CONTROL_API_KEY") or os.getenv("OPENAI_API_KEY")
         resolved_url = base_url or os.getenv("PC_CONTROL_BASE_URL") or os.getenv("OPENAI_BASE_URL")
         self.base_url: str | None = resolved_url
-        self.model = model or os.getenv("PC_CONTROL_MODEL") or "gpt-4o-mini"
+        resolved_model = model or os.getenv("PC_CONTROL_MODEL")
+        if not resolved_model:
+            # DeepSeek V4.1 Flash (`deepseek-flash`) is the official Computer Use model.
+            resolved_model = (
+                DEEPSEEK_DEFAULT_MODEL if _is_deepseek_endpoint(resolved_url) else "gpt-4o-mini"
+            )
+        self.model = resolved_model
+        is_deepseek = _looks_like_deepseek(self.model, resolved_url)
+        resolved_key = (
+            api_key
+            or os.getenv("PC_CONTROL_API_KEY")
+            or (os.getenv("DEEPSEEK_API_KEY") if is_deepseek else None)
+            or os.getenv("OPENAI_API_KEY")
+        )
+        if text_only is not None:
+            self.text_only = bool(text_only)
+        else:
+            env_text_only = _parse_optional_bool(os.getenv("PC_CONTROL_TEXT_ONLY"))
+            self.text_only = (
+                env_text_only
+                if env_text_only is not None
+                else _is_text_only_model(self.model, resolved_url)
+            )
+        self.is_reasoning_model = _is_reasoning_model(self.model)
+        # Optional DeepSeek thinking-mode override (PC_CONTROL_THINKING=1/0, default: server default).
+        self.thinking: bool | None = _parse_optional_bool(os.getenv("PC_CONTROL_THINKING"))
+
         if image_max_width is not None:
             self.image_max_width = int(image_max_width)
         else:
@@ -324,30 +471,88 @@ class VLMClient:
             raise ValueError(
                 "Missing API key. Set PC_CONTROL_API_KEY or OPENAI_API_KEY in environment."
             )
-        self._client = OpenAI(api_key=resolved_key, base_url=resolved_url)
+        client_kwargs: dict[str, Any] = {"api_key": resolved_key, "base_url": resolved_url}
+        raw_timeout = os.getenv("PC_CONTROL_TIMEOUT")
+        if raw_timeout is not None:
+            try:
+                parsed_timeout = float(raw_timeout)
+                if parsed_timeout > 0:
+                    client_kwargs["timeout"] = parsed_timeout
+            except ValueError:
+                pass
+        elif self.is_reasoning_model:
+            client_kwargs["timeout"] = 60.0
+        self._client = OpenAI(**client_kwargs)
+
+    def _build_user_message(
+        self,
+        text: str,
+        image: Image.Image | None = None,
+        *,
+        quality: int | None = None,
+        max_width: int | None = None,
+    ) -> dict[str, Any]:
+        """Build either a plain-text user message or a multimodal text+image_url message."""
+        if self.text_only or image is None:
+            return {"role": "user", "content": text}
+        b64_img, _ = image_to_base64(
+            image,
+            fmt="JPEG",
+            quality=self.image_quality if quality is None else quality,
+            max_width=self.image_max_width if max_width is None else max_width,
+        )
+        return {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                },
+            ],
+        }
+
+    def _create_completion(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        max_tokens: int,
+    ) -> Any:
+        """Send chat completion request, adapting parameters for reasoning/thinking models."""
+        if self.is_reasoning_model:
+            token_floor = 2048 if _is_deepseek_flash_model(self.model) else 1024
+            resolved_max_tokens = max(max_tokens, token_floor)
+        else:
+            resolved_max_tokens = max_tokens
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": resolved_max_tokens,
+        }
+        if not self.is_reasoning_model:
+            kwargs["temperature"] = temperature
+        if self.thinking is not None and _looks_like_deepseek(self.model, self.base_url):
+            kwargs["extra_body"] = {
+                "thinking": {"type": "enabled" if self.thinking else "disabled"}
+            }
+        return self._client.chat.completions.create(**kwargs)
 
     def ping(self) -> str:
-        """Send a minimal vision request to verify API key, endpoint, and model connectivity."""
-        probe_img = Image.new("RGB", (64, 64), color=(32, 64, 96))
-        b64_img, _ = image_to_base64(probe_img, fmt="JPEG", quality=80, max_width=64)
-        response = self._client.chat.completions.create(
-            model=self.model,
+        """Send a minimal request to verify API key, endpoint, and model connectivity."""
+        probe_img = None if self.text_only else Image.new("RGB", (64, 64), color=(32, 64, 96))
+        user_msg = self._build_user_message(
+            "Reply with OK.",
+            probe_img,
+            quality=80,
+            max_width=64,
+        )
+        response = self._create_completion(
+            messages=[user_msg],
             temperature=0.0,
             max_tokens=16,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Reply with OK."},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
-                        },
-                    ],
-                }
-            ],
         )
-        return (response.choices[0].message.content or "").strip()
+        return _extract_message_text(response.choices[0].message)
 
     def decide_action(
         self,
@@ -357,44 +562,34 @@ class VLMClient:
         monitor: MonitorInfo,
         history: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Ask the VLM to choose the next GUI action given the current screen."""
-        annotated = annotate_som(image, elements) if elements else image
-        b64_img, _ = image_to_base64(
-            annotated,
-            fmt="JPEG",
-            quality=self.image_quality,
-            max_width=self.image_max_width,
+        """Ask the VLM/LLM to choose the next GUI action given the current screen."""
+        ocr_summary = _format_elements_summary(
+            elements,
+            monitor,
+            include_coords=self.text_only,
         )
-
-        ocr_summary = "\n".join(
-            f"[{el.index}] ({el.control_type}) {el.text}" for el in elements[:160]
-        ) or "(No UI/OCR elements detected)"
         recent_history = "\n".join(history[-6:]) if history else "(None)"
 
+        coord_hint = (
+            f"Screen size: {monitor.width}x{monitor.height}; "
+            "Coordinate space: normalized 0..1000 (ALWAYS prefer click_element [id] when listed)"
+        )
         user_text = (
             f"Goal: {task}\n"
-            "Coordinate space: normalized 0..1000 (ALWAYS prefer click_element [id] when listed)\n"
+            f"{coord_hint}\n"
             f"Recent actions:\n{recent_history}\n\n"
             f"Detected UI & OCR elements:\n{ocr_summary}"
         )
 
-        response = self._client.chat.completions.create(
-            model=self.model,
+        vision_image = None if self.text_only else (annotate_som(image, elements) if elements else image)
+        system_prompt = _TEXT_ONLY_SYSTEM_PROMPT if self.text_only else _SYSTEM_PROMPT
+        response = self._create_completion(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                self._build_user_message(user_text, vision_image),
+            ],
             temperature=0.1,
             max_tokens=220,
-            messages=[
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_text},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
-                        },
-                    ],
-                },
-            ],
         )
-        content = response.choices[0].message.content or "{}"
+        content = _extract_message_text(response.choices[0].message) or "{}"
         return _extract_json(content)

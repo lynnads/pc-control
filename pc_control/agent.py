@@ -13,15 +13,23 @@ from typing import Any
 from dotenv import load_dotenv
 from PIL import Image
 
-from pc_control.controller import EmergencyStopError, FailsafeGuard, InputController
+from pc_control.controller import (
+    BackgroundInputController,
+    EmergencyStopError,
+    FailsafeGuard,
+    InputController,
+)
+from pc_control.flows import FlowError, FlowRunner, flow_uses_action, load_flow
 from pc_control.screen import (
     MonitorInfo,
     capture_screen,
     capture_window,
+    capture_window_by_hwnd,
     compute_frame_diff,
     enable_dpi_awareness,
     find_windows,
     normalized_to_screen,
+    parse_hwnd,
 )
 from pc_control.uia import UIAutomationDetector
 from pc_control.vision import (
@@ -46,6 +54,8 @@ class AgentConfig:
     stop_key: str = "f12"
     dry_run: bool = False
     window_title: str | None = None
+    window_hwnd: int | None = None
+    background_input: bool = False
     use_uia: bool = True
     trace_dir: str | None = None
     wait_timeout: float = 2.0
@@ -149,11 +159,23 @@ class AutomationAgent:
         self._last_ocr_ran: bool = False
 
     def _capture(self, focus_window_flag: bool = True) -> tuple[Image.Image, MonitorInfo, int | None]:
-        """Capture either the configured target window or the configured monitor."""
+        """Capture either the configured target window or the configured monitor.
+
+        `window_hwnd` pins an exact window instance (needed when several windows share the
+        same title, e.g. multi-boxed game clients). In background-input mode the target
+        window is never brought to the foreground while capturing.
+        """
+        focus = focus_window_flag and not self.config.background_input
+        if self.config.window_hwnd is not None:
+            img, monitor, win = capture_window_by_hwnd(
+                self.config.window_hwnd,
+                focus=focus,
+            )
+            return img, monitor, win.hwnd
         if self.config.window_title:
             img, monitor, win = capture_window(
                 self.config.window_title,
-                focus=focus_window_flag,
+                focus=focus,
             )
             return img, monitor, win.hwnd
         img, monitor = capture_screen(self.config.monitor_index)
@@ -501,12 +523,31 @@ class AutomationAgent:
 def main(argv: list[str] | None = None) -> int:
     project_env = Path(__file__).resolve().parent.parent / ".env"
     if project_env.exists():
-        load_dotenv(project_env)
+        # The project .env is the documented config for this CLI; let it win over stale
+        # PC_CONTROL_* variables inherited from the surrounding shell/workspace session.
+        load_dotenv(project_env, override=True)
     load_dotenv()
     enable_dpi_awareness()
 
     parser = argparse.ArgumentParser(description="Windows Hybrid UIA + OCR + VLM PC Control")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    def _add_target_args(target_parser: argparse.ArgumentParser) -> None:
+        target_parser.add_argument(
+            "--window",
+            default=None,
+            help="Target window title substring (first match)",
+        )
+        target_parser.add_argument(
+            "--hwnd",
+            default=None,
+            help="Target window handle (decimal or 0x hex); stable for multi-instance windows",
+        )
+        target_parser.add_argument(
+            "--bg-input",
+            action="store_true",
+            help="Post window messages to the target HWND instead of global foreground input",
+        )
 
     p_ocr = sub.add_parser("click-text", help="Fast local UIA+OCR text lookup and click")
     p_ocr.add_argument("query", help="Text to locate and click on screen")
@@ -518,7 +559,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of clicks, e.g. 2 for double-click (default: 1)",
     )
     p_ocr.add_argument("--monitor", type=int, default=1, help="Monitor index (default: 1)")
-    p_ocr.add_argument("--window", default=None, help="Target window title substring")
     p_ocr.add_argument("--no-uia", action="store_true", help="Disable Windows UI Automation")
     p_ocr.add_argument(
         "--force-ocr",
@@ -527,21 +567,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_ocr.add_argument("--trace-dir", default=None, help="Directory to save debug screenshots")
     p_ocr.add_argument("--dry-run", action="store_true", help="Locate without clicking")
+    _add_target_args(p_ocr)
 
     p_tpl = sub.add_parser("click-template", help="Locate icon template via OpenCV and click")
     p_tpl.add_argument("template", help="Path to template image file")
     p_tpl.add_argument("--threshold", type=float, default=0.85, help="Match threshold (default: 0.85)")
     p_tpl.add_argument("--clicks", type=int, default=1, help="Number of clicks (default: 1)")
     p_tpl.add_argument("--monitor", type=int, default=1, help="Monitor index (default: 1)")
-    p_tpl.add_argument("--window", default=None, help="Target window title substring")
     p_tpl.add_argument("--trace-dir", default=None, help="Directory to save debug screenshots")
     p_tpl.add_argument("--dry-run", action="store_true", help="Locate without clicking")
+    _add_target_args(p_tpl)
 
     p_task = sub.add_parser("run", help="Run natural-language task with UIA + OCR + VLM loop")
     p_task.add_argument("goal", help="Goal description in natural language")
     p_task.add_argument("--max-steps", type=int, default=15)
     p_task.add_argument("--monitor", type=int, default=1)
-    p_task.add_argument("--window", default=None, help="Target window title substring")
     p_task.add_argument("--no-uia", action="store_true", help="Disable Windows UI Automation")
     p_task.add_argument(
         "--force-ocr",
@@ -550,13 +590,49 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_task.add_argument("--trace-dir", default=None, help="Directory to save debug screenshots")
     p_task.add_argument("--dry-run", action="store_true")
+    _add_target_args(p_task)
 
-    sub.add_parser("list-windows", help="List currently visible desktop windows")
+    p_play = sub.add_parser("play", help="Run a deterministic YAML/JSON flow file")
+    p_play.add_argument("flow", help="Path to flow file (.yaml/.yml/.json)")
+    p_play.add_argument("--monitor", type=int, default=None, help="Monitor index (default: 1)")
+    p_play.add_argument("--max-steps", type=int, default=15, help="Max steps for run_task actions")
+    p_play.add_argument("--no-uia", action="store_true", help="Disable Windows UI Automation")
+    p_play.add_argument(
+        "--force-ocr",
+        action="store_true",
+        help="Always run OCR even when UIA detects controls",
+    )
+    p_play.add_argument("--trace-dir", default=None, help="Directory to save debug screenshots")
+    p_play.add_argument("--dry-run", action="store_true")
+    _add_target_args(p_play)
+
+    p_win = sub.add_parser("list-windows", help="List currently visible desktop windows")
+    p_win.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_win.add_argument("--pid", type=int, default=None, help="Only show windows of this PID")
+
     sub.add_parser("check-vlm", help="Verify VLM API credentials and vision connectivity")
 
     args = parser.parse_args(argv)
     if args.command == "list-windows":
         windows = find_windows()
+        if args.pid is not None:
+            windows = [win for win in windows if win.pid == args.pid]
+        if args.json:
+            payload = [
+                {
+                    "hwnd": win.hwnd,
+                    "pid": win.pid,
+                    "title": win.title,
+                    "left": win.left,
+                    "top": win.top,
+                    "width": win.width,
+                    "height": win.height,
+                    "is_minimized": win.is_minimized,
+                }
+                for win in windows
+            ]
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
         for win in windows:
             status = " [minimized]" if win.is_minimized else ""
             print(
@@ -567,8 +643,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-vlm":
         try:
             vlm = VLMClient()
+            mode = "text-only (no image_url)" if vlm.text_only else "vision (image_url)"
             print(f"Model: {vlm.model}")
             print(f"Base URL: {vlm.base_url or '(default OpenAI)'}")
+            print(f"Mode: {mode}")
+            if vlm.thinking is not None:
+                print(f"Thinking: {'enabled' if vlm.thinking else 'disabled'}")
             reply = vlm.ping()
             print(f"VLM OK: {reply}")
             return 0
@@ -582,19 +662,81 @@ def main(argv: list[str] | None = None) -> int:
             print(f"VLM check failed: {exc}", file=sys.stderr)
             return 1
 
+    flow: dict[str, Any] | None = None
+    target: dict[str, Any] = {}
+    window_title = args.window
+    explicit_hwnd: int | None = None
+    if args.hwnd:
+        try:
+            explicit_hwnd = parse_hwnd(args.hwnd)
+        except ValueError as exc:
+            print(f"Invalid --hwnd: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "play":
+        try:
+            flow = load_flow(args.flow)
+        except FlowError as exc:
+            print(f"Flow error: {exc}", file=sys.stderr)
+            return 2
+        raw_target = flow.get("target") or {}
+        if not isinstance(raw_target, dict):
+            print("Flow error: 'target' must be a mapping/object", file=sys.stderr)
+            return 2
+        target = raw_target
+        if window_title is None and target.get("window"):
+            window_title = str(target["window"])
+        if explicit_hwnd is None and target.get("hwnd") is not None:
+            try:
+                explicit_hwnd = parse_hwnd(target["hwnd"])
+            except ValueError as exc:
+                print(f"Flow error: invalid target.hwnd: {exc}", file=sys.stderr)
+                return 2
+
+    bg_input = bool(getattr(args, "bg_input", False))
+    resolved_hwnd = explicit_hwnd
+    if bg_input and resolved_hwnd is None and window_title:
+        matches = find_windows(window_title)
+        if not matches:
+            print(f"Window not found: {window_title!r}", file=sys.stderr)
+            return 1
+        resolved_hwnd = matches[0].hwnd
+    if bg_input and resolved_hwnd is None:
+        print("--bg-input requires --hwnd or --window", file=sys.stderr)
+        return 2
+
+    monitor_index = args.monitor
+    if monitor_index is None:
+        monitor_index = int(target.get("monitor", 1)) if target.get("monitor") is not None else 1
+
+    trace_dir = args.trace_dir
+    if trace_dir is None and flow is not None and flow.get("trace_dir"):
+        trace_dir = str(flow["trace_dir"])
+
     config = AgentConfig(
-        monitor_index=args.monitor,
+        monitor_index=monitor_index,
         dry_run=args.dry_run,
-        window_title=args.window,
+        window_title=window_title,
+        window_hwnd=resolved_hwnd,
+        background_input=bg_input,
         use_uia=not getattr(args, "no_uia", False),
         always_ocr=getattr(args, "force_ocr", False),
-        trace_dir=args.trace_dir,
+        trace_dir=trace_dir,
     )
+    if args.command in {"run", "play"}:
+        config.max_steps = args.max_steps
     ocr = LocalOCR()
 
     try:
         with FailsafeGuard(stop_key=config.stop_key) as guard:
-            controller = InputController(stop_event=guard.stop_event)
+            if bg_input and resolved_hwnd is not None:
+                controller: InputController = BackgroundInputController(
+                    hwnd=resolved_hwnd,
+                    stop_event=guard.stop_event,
+                )
+            else:
+                controller = InputController(stop_event=guard.stop_event)
+
             if args.command == "click-text":
                 agent = AutomationAgent(controller=controller, ocr=ocr, config=config)
                 ok = agent.click_text(args.query, exact=args.exact, clicks=args.clicks)
@@ -607,18 +749,38 @@ def main(argv: list[str] | None = None) -> int:
                 print("Template matched and clicked." if ok else f"Template not found: {args.template!r}")
                 return 0 if ok else 1
 
+            if args.command == "play":
+                vlm = None
+                if flow is not None and flow_uses_action(flow, "run_task"):
+                    vlm = VLMClient()
+                agent = AutomationAgent(
+                    controller=controller,
+                    ocr=ocr,
+                    vlm=vlm,
+                    config=config,
+                )
+                runner = FlowRunner(agent, flow or {})
+                runner.run()
+                return 0
+
             config.max_steps = args.max_steps
             vlm = VLMClient()
             agent = AutomationAgent(controller=controller, ocr=ocr, vlm=vlm, config=config)
             agent.run_task(args.goal)
             return 0
+    except FlowError as exc:
+        print(f"Flow error: {exc}", file=sys.stderr)
+        return 1
+    except LookupError as exc:
+        print(f"Window not found: {exc}", file=sys.stderr)
+        return 1
     except ValueError as exc:
         print(
             f"Configuration error: {exc} Copy .env.example to .env and set PC_CONTROL_API_KEY.",
             file=sys.stderr,
         )
         return 2
-    except (EmergencyStopError, LookupError) as exc:
+    except EmergencyStopError as exc:
         print(f"Stopped: {exc}", file=sys.stderr)
         return 130
 

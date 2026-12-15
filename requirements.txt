@@ -8,5 +8,6 @@ pyperclip>=1.8.2
 pynput>=1.7.6
 openai>=1.30.0
 python-dotenv>=1.0.0
+pyyaml>=6.0
 pytest>=8.0.0
 uiautomation>=2.0.20

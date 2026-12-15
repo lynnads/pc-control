@@ -11,13 +11,29 @@ from PIL import Image, ImageDraw
 import pytest
 
 from pc_control.agent import AgentConfig, AutomationAgent
-from pc_control.controller import InputController, _INPUT, _send_unicode_char
+from pc_control.controller import (
+    BackgroundInputController,
+    InputController,
+    _INPUT,
+    _WM_CHAR,
+    _WM_KEYDOWN,
+    _WM_KEYUP,
+    _WM_LBUTTONDBLCLK,
+    _WM_LBUTTONDOWN,
+    _WM_LBUTTONUP,
+    _WM_MOUSEMOVE,
+    _WM_MOUSEWHEEL,
+    _key_to_vk,
+    _send_unicode_char,
+)
+from pc_control.flows import FlowError, FlowRunner, flow_uses_action, load_flow
 from pc_control.screen import (
     MonitorInfo,
     WindowInfo,
     compute_frame_diff,
     image_to_base64,
     normalized_to_screen,
+    parse_hwnd,
     rank_windows,
 )
 from pc_control.uia import UIAutomationDetector
@@ -235,6 +251,8 @@ def test_rank_windows_exact_match_and_filters_slivers() -> None:
 def test_vlm_client_ping_and_missing_key_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PC_CONTROL_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("PC_CONTROL_TEXT_ONLY", raising=False)
     with pytest.raises(ValueError, match="Missing API key"):
         VLMClient()
 
@@ -415,6 +433,430 @@ def test_vlm_history_omits_raw_pixel_coords() -> None:
     assert "580" not in step2_history_text
     assert "740" not in step2_history_text
     assert "DONE: ok" in history[-1]
+
+
+def test_vlm_client_deepseek_reasoner_text_only_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PC_CONTROL_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("PC_CONTROL_TEXT_ONLY", raising=False)
+    monkeypatch.delenv("PC_CONTROL_TIMEOUT", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+
+    ping_resp = MagicMock()
+    ping_resp.choices = [MagicMock(message=MagicMock(content="OK", reasoning_content="checking"))]
+    action_resp = MagicMock()
+    action_resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                content='{"action": "click_element", "element_id": 1, "button": "left", "clicks": 1, "reason": "ok"}',
+                reasoning_content="step thinking",
+            )
+        )
+    ]
+    fake_client = MagicMock()
+    fake_client.chat.completions.create.side_effect = [ping_resp, action_resp]
+
+    with patch("pc_control.vision.OpenAI", return_value=fake_client) as mock_openai:
+        client = VLMClient(
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-reasoner",
+        )
+        assert client.text_only is True
+        assert client.is_reasoning_model is True
+        mock_openai.assert_called_once_with(
+            api_key="ds-test-key",
+            base_url="https://api.deepseek.com/v1",
+            timeout=60.0,
+        )
+
+        assert client.ping() == "OK"
+        ping_kwargs = fake_client.chat.completions.create.call_args_list[0].kwargs
+        assert ping_kwargs["model"] == "deepseek-reasoner"
+        assert ping_kwargs["max_tokens"] >= 1024
+        assert "temperature" not in ping_kwargs
+        assert isinstance(ping_kwargs["messages"][0]["content"], str)
+
+        img = Image.new("RGB", (1000, 1000), color=(0, 0, 0))
+        mon = MonitorInfo(index=1, left=0, top=0, width=1000, height=1000)
+        els = [TextElement(1, "登录", 0.99, (400, 300, 600, 340), (500, 320), control_type="Button")]
+        decision = client.decide_action(img, "点击登录", els, mon)
+        assert decision["action"] == "click_element"
+        assert decision["element_id"] == 1
+
+        act_kwargs = fake_client.chat.completions.create.call_args_list[1].kwargs
+        assert "temperature" not in act_kwargs
+        assert act_kwargs["max_tokens"] >= 1024
+        user_msg = act_kwargs["messages"][1]["content"]
+        assert isinstance(user_msg, str)
+        assert "@(nx=500, ny=320)" in user_msg
+
+
+def test_vlm_client_text_only_override_and_vl_model_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PC_CONTROL_TEXT_ONLY", raising=False)
+    with patch("pc_control.vision.OpenAI"):
+        ds_vl = VLMClient(api_key="k", model="deepseek-vl2")
+        assert ds_vl.text_only is False
+
+        monkeypatch.setenv("PC_CONTROL_TEXT_ONLY", "0")
+        forced_vision = VLMClient(api_key="k", base_url="https://api.deepseek.com/v1", model="deepseek-chat")
+        assert forced_vision.text_only is False
+
+        explicit_text = VLMClient(api_key="k", model="gpt-4o-mini", text_only=True)
+        assert explicit_text.text_only is True
+
+
+def test_vlm_client_deepseek_flash_computer_use_vision_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "PC_CONTROL_MODEL",
+        "PC_CONTROL_BASE_URL",
+        "PC_CONTROL_API_KEY",
+        "OPENAI_API_KEY",
+        "PC_CONTROL_TEXT_ONLY",
+        "PC_CONTROL_TIMEOUT",
+        "PC_CONTROL_THINKING",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-test-key")
+
+    action_resp = MagicMock()
+    action_resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                content='{"action": "click", "nx": 100, "ny": 200, "reason": "ok"}',
+                reasoning_content="step thinking",
+            )
+        )
+    ]
+    fake_client = MagicMock()
+    fake_client.chat.completions.create.return_value = action_resp
+
+    with patch("pc_control.vision.OpenAI", return_value=fake_client) as mock_openai:
+        client = VLMClient(base_url="https://api.deepseek.com/v1", model="deepseek-flash")
+        assert client.text_only is False
+        assert client.is_reasoning_model is True
+        mock_openai.assert_called_once_with(
+            api_key="ds-test-key",
+            base_url="https://api.deepseek.com/v1",
+            timeout=60.0,
+        )
+
+        img = Image.new("RGB", (1000, 1000), color=(0, 0, 0))
+        mon = MonitorInfo(index=1, left=0, top=0, width=1000, height=1000)
+        els = [TextElement(1, "确定", 0.99, (400, 300, 600, 340), (500, 320), control_type="Button")]
+        decision = client.decide_action(img, "点击确定", els, mon)
+        assert decision["action"] == "click"
+
+        act_kwargs = fake_client.chat.completions.create.call_args.kwargs
+        assert act_kwargs["model"] == "deepseek-flash"
+        assert act_kwargs["max_tokens"] >= 2048
+        assert "temperature" not in act_kwargs
+        assert "extra_body" not in act_kwargs
+        user_msg = act_kwargs["messages"][1]["content"]
+        assert isinstance(user_msg, list)
+        image_parts = [p for p in user_msg if p.get("type") == "image_url"]
+        assert image_parts, "deepseek-flash must receive a screenshot in vision/CUA mode"
+        assert image_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_vlm_client_deepseek_default_model_and_thinking_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "PC_CONTROL_MODEL",
+        "PC_CONTROL_BASE_URL",
+        "OPENAI_BASE_URL",
+        "PC_CONTROL_TEXT_ONLY",
+        "PC_CONTROL_THINKING",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    with patch("pc_control.vision.OpenAI") as mock_openai:
+        default_ds = VLMClient(api_key="k", base_url="https://api.deepseek.com/v1")
+        assert default_ds.model == "deepseek-flash"
+        assert default_ds.text_only is False
+        assert default_ds.thinking is None
+
+        monkeypatch.setenv("PC_CONTROL_THINKING", "0")
+        disabled = VLMClient(
+            api_key="k",
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-flash",
+        )
+        assert disabled.thinking is False
+        ping_resp = MagicMock()
+        ping_resp.choices = [MagicMock(message=MagicMock(content="OK", reasoning_content=""))]
+        mock_openai.return_value.chat.completions.create.return_value = ping_resp
+        assert disabled.ping() == "OK"
+        call_kwargs = mock_openai.return_value.chat.completions.create.call_args.kwargs
+        assert call_kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+def test_vlm_client_legacy_deepseek_models_stay_text_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PC_CONTROL_TEXT_ONLY", raising=False)
+    monkeypatch.delenv("PC_CONTROL_THINKING", raising=False)
+    with patch("pc_control.vision.OpenAI"):
+        for name in ("deepseek-reasoner", "deepseek-chat", "deepseek-v4-pro"):
+            client = VLMClient(api_key="k", base_url="https://api.deepseek.com/v1", model=name)
+            assert client.text_only is True
+
+        flash = VLMClient(
+            api_key="k",
+            base_url="https://api.deepseek.com/v1",
+            model="deepseek-flash",
+        )
+        assert flash.text_only is False
+
+        third_party = VLMClient(
+            api_key="k",
+            base_url="https://api.siliconflow.cn/v1",
+            model="deepseek-ai/DeepSeek-V4.1-Flash",
+        )
+        assert third_party.text_only is False
+
+
+def test_parse_hwnd_decimal_and_hex() -> None:
+    assert parse_hwnd("12345") == 12345
+    assert parse_hwnd("0x1A2B") == 0x1A2B
+    assert parse_hwnd(99) == 99
+    with pytest.raises(ValueError):
+        parse_hwnd("0")
+    with pytest.raises(ValueError):
+        parse_hwnd("abc")
+
+
+def test_key_to_vk_mapping() -> None:
+    assert _key_to_vk("enter") == 0x0D
+    assert _key_to_vk("f12") == 0x7B
+    assert _key_to_vk("a") == ord("A")
+    with pytest.raises(ValueError):
+        _key_to_vk("not-a-key")
+
+
+def test_background_controller_click_and_type_messages() -> None:
+    sent: list[tuple[int, int, int]] = []
+    ctrl = BackgroundInputController(hwnd=0x1234)
+    ctrl._post = lambda msg, wparam=0, lparam=0: sent.append((msg, wparam, lparam)) or True  # type: ignore[method-assign]
+    ctrl._client_point = lambda x, y: (10, 20)  # type: ignore[method-assign]
+
+    lp = (20 << 16) | 10
+    ctrl.click(100, 200, clicks=2)
+    assert sent == [
+        (_WM_MOUSEMOVE, 0, lp),
+        (_WM_LBUTTONDOWN, 0x0001, lp),
+        (_WM_LBUTTONUP, 0, lp),
+        (_WM_LBUTTONDBLCLK, 0x0001, lp),
+        (_WM_LBUTTONUP, 0, lp),
+    ]
+
+    sent.clear()
+    ctrl.type_text("你A", press_enter=True)
+    assert sent[0] == (_WM_CHAR, ord("你"), 1)
+    assert sent[1] == (_WM_CHAR, ord("A"), 1)
+    assert [msg for msg, _, _ in sent[2:]] == [_WM_KEYDOWN, _WM_KEYUP]
+
+    sent.clear()
+    ctrl.hotkey("ctrl", "c")
+    assert [(msg, wp) for msg, wp, _ in sent] == [
+        (_WM_KEYDOWN, 0x11),
+        (_WM_KEYDOWN, ord("C")),
+        (_WM_KEYUP, ord("C")),
+        (_WM_KEYUP, 0x11),
+    ]
+
+
+def test_background_controller_scroll_wheel_message() -> None:
+    sent: list[tuple[int, int, int]] = []
+    ctrl = BackgroundInputController(hwnd=0x1234)
+    ctrl._post = lambda msg, wparam=0, lparam=0: sent.append((msg, wparam, lparam)) or True  # type: ignore[method-assign]
+    ctrl.scroll(2, x=300, y=400)
+    assert sent == [(_WM_MOUSEWHEEL, 240 << 16, (400 << 16) | 300)]
+
+
+def test_agent_capture_by_hwnd_and_background_focus() -> None:
+    controller = MagicMock()
+    ocr = MagicMock()
+    img = Image.new("RGB", (100, 80), color=(1, 2, 3))
+    mon = MonitorInfo(-1, 10, 20, 100, 80)
+    win = WindowInfo(hwnd=0x1234, title="Game", left=10, top=20, width=100, height=80)
+    agent = AutomationAgent(
+        controller=controller,
+        ocr=ocr,
+        config=AgentConfig(
+            window_title="Game",
+            window_hwnd=0x1234,
+            background_input=True,
+            use_uia=False,
+        ),
+    )
+    with patch(
+        "pc_control.agent.capture_window_by_hwnd", return_value=(img, mon, win)
+    ) as mock_cap:
+        out_img, out_mon, out_hwnd = agent._capture(focus_window_flag=True)
+        assert out_hwnd == 0x1234
+        assert out_mon == mon
+        mock_cap.assert_called_once_with(0x1234, focus=False)
+
+        mock_cap.reset_mock()
+        agent.config.background_input = False
+        agent._capture(focus_window_flag=True)
+        mock_cap.assert_called_once_with(0x1234, focus=True)
+
+
+def _make_flow_agent() -> MagicMock:
+    agent = MagicMock()
+    agent.config = AgentConfig(dry_run=False, use_uia=False)
+    agent.controller = MagicMock()
+    agent.click_text.return_value = True
+    agent.click_template.return_value = True
+    agent.execute_action.return_value = (False, "action ok")
+    agent._capture.return_value = (
+        Image.new("RGB", (100, 100)),
+        MonitorInfo(index=1, left=0, top=0, width=100, height=100),
+        None,
+    )
+    agent._perceive.return_value = [
+        TextElement(1, "师门", 0.99, (10, 10, 50, 30), (30, 20))
+    ]
+    agent.run_task.return_value = ["[Step 1] DONE: ok"]
+    return agent
+
+
+def test_flow_loads_yaml_and_runs_basic_steps(tmp_path: Path) -> None:
+    flow_file = tmp_path / "demo.yaml"
+    flow_file.write_text(
+        """
+name: demo
+target:
+  window: "记事本"
+  hwnd: 0x1234
+steps:
+  - action: click_text
+    query: "任务"
+  - action: click_template
+    template: tpl.png
+    threshold: 0.9
+  - action: click
+    nx: 500
+    ny: 250
+  - action: type_text
+    text: "hello"
+    press_enter: true
+  - action: hotkey
+    keys: ["ctrl", "c"]
+  - action: wait_text
+    query: "师门"
+    timeout: 0.1
+  - action: log
+    message: "done"
+""",
+        encoding="utf-8",
+    )
+    flow = load_flow(flow_file)
+    assert flow["target"]["window"] == "记事本"
+    assert flow_uses_action(flow, "run_task") is False
+
+    agent = _make_flow_agent()
+    history = FlowRunner(agent, flow).run()
+
+    agent.click_text.assert_called_once_with("任务", exact=False, clicks=1)
+    agent.click_template.assert_called_once_with("tpl.png", threshold=0.9, clicks=1)
+    assert agent.execute_action.call_count == 3
+    first = agent.execute_action.call_args_list[0].args[0]
+    assert first["action"] == "click" and first["nx"] == 500 and first["ny"] == 250
+    second = agent.execute_action.call_args_list[1].args[0]
+    assert second["action"] == "type_text" and second["press_enter"] is True
+    third = agent.execute_action.call_args_list[2].args[0]
+    assert third["action"] == "hotkey" and third["keys"] == ["ctrl", "c"]
+    assert any("LOG done" in line for line in history)
+
+
+def test_flow_loads_json(tmp_path: Path) -> None:
+    flow_file = tmp_path / "flow.json"
+    flow_file.write_text(
+        json.dumps({"steps": [{"action": "log", "message": "hi"}]}),
+        encoding="utf-8",
+    )
+    flow = load_flow(flow_file)
+    history = FlowRunner(_make_flow_agent(), flow).run()
+    assert "LOG hi" in history[0]
+
+
+def test_flow_loop_if_and_optional_steps() -> None:
+    agent = _make_flow_agent()
+    agent.click_text.return_value = False
+    flow = {
+        "steps": [
+            {"action": "click_text", "query": "missing", "optional": True},
+            {
+                "action": "if_text",
+                "query": "师门",
+                "then": [{"action": "hotkey", "keys": ["esc"]}],
+                "else": [{"action": "log", "message": "else branch"}],
+            },
+            {
+                "action": "loop",
+                "times": 2,
+                "steps": [{"action": "click", "nx": 100, "ny": 200}],
+            },
+            {
+                "action": "loop",
+                "until_text": "师门",
+                "max_iterations": 3,
+                "steps": [{"action": "log", "message": "tick"}],
+            },
+        ]
+    }
+    history = FlowRunner(agent, flow).run()
+    assert any("SKIP" in line for line in history)
+    assert any("if_text" in line and "then" in line for line in history)
+    assert not any("else branch" in line for line in history)
+    assert agent.execute_action.call_count == 3
+    assert any("loop x2" in line for line in history)
+    assert any("loop until_text" in line for line in history)
+    assert any("LOG tick" in line for line in history)
+
+
+def test_flow_errors(tmp_path: Path) -> None:
+    with pytest.raises(FlowError):
+        load_flow(tmp_path / "missing.yaml")
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_text("name: x\nsteps: []\n", encoding="utf-8")
+    with pytest.raises(FlowError, match="non-empty"):
+        load_flow(bad)
+
+    agent = _make_flow_agent()
+    with pytest.raises(FlowError, match="Unknown flow action"):
+        FlowRunner(agent, {"steps": [{"action": "nope"}]}).run()
+
+    agent.click_text.return_value = False
+    with pytest.raises(FlowError, match="Text not found"):
+        FlowRunner(agent, {"steps": [{"action": "click_text", "query": "x"}]}).run()
+
+    with pytest.raises(FlowError, match="requires field"):
+        FlowRunner(agent, {"steps": [{"action": "click", "nx": 1}]}).run()
+
+
+def test_cli_list_windows_json(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    from pc_control import agent as agent_module
+
+    windows = [
+        WindowInfo(123, "梦幻西游", 0, 0, 800, 600, pid=4321),
+        WindowInfo(456, "记事本", 0, 0, 800, 600, pid=999),
+    ]
+    monkeypatch.setattr(agent_module, "find_windows", lambda *a, **k: windows)
+    monkeypatch.setattr(agent_module, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(agent_module, "enable_dpi_awareness", lambda: True)
+    assert agent_module.main(["list-windows", "--json", "--pid", "4321"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(payload) == 1
+    assert payload[0]["hwnd"] == 123
+    assert payload[0]["pid"] == 4321
+    assert payload[0]["title"] == "梦幻西游"
 
 
 
