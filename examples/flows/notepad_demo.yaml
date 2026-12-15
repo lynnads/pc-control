@@ -1,0 +1,24 @@
+# 记事本确定性流程示例（先配好 PC_CONTROL_* 环境变量；可用 --dry-run 预演）
+# 用法：
+#   python -m pc_control.agent play examples/flows/notepad_demo.yaml --window "记事本" --dry-run
+#   python -m pc_control.agent play examples/flows/notepad_demo.yaml --window "记事本"
+#
+# 多开同标题窗口时，把 target.hwnd 填成 `list-windows --json` 查到的 HWND，
+# 或命令行传 --hwnd 0x... 覆盖。
+name: 记事本输入示例
+target:
+  window: "记事本"
+  # hwnd: 123456
+steps:
+  - action: wait_text
+    query: "记事本"
+    timeout: 3
+    optional: true
+  - action: type_text
+    text: "pc-control flow demo\n第二行文本"
+    delay: 0.5
+  - action: hotkey
+    keys: ["ctrl", "a"]
+    delay: 0.2
+  - action: log
+    message: "示例流程结束（真实运行会选中刚才输入的文本）"

@@ -1,0 +1,47 @@
+# 梦幻西游·师门任务流程示例（需要按自己的游戏窗口重新截图替换模板）
+# 使用前务必先用 --dry-run 预演，并确认窗口分辨率/位置固定：
+#   python -m pc_control.agent play examples/flows/mh_shi_men_demo.yaml --window "梦幻西游" --no-uia --force-ocr --dry-run --trace-dir traces/mh_flow
+#
+# 五开时每个号用独立 HWND 精确绑定，例如：
+#   python -m pc_control.agent list-windows --json | findstr /i "梦幻"
+#   python -m pc_control.agent play examples/flows/mh_shi_men_demo.yaml --hwnd 0x1A2B3C --no-uia --force-ocr --dry-run
+# 如果游戏使用 Raw Input / DirectInput 忽略后台消息，请去掉 --bg-input（或不用 --bg-input），
+# 用前台模式逐个窗口执行。
+name: 梦幻西游师门任务示例
+target:
+  window: "梦幻西游"
+  # hwnd: 0x1A2B3C
+steps:
+  - action: click_text
+    query: "任务"
+    exact: true
+    optional: true          # 任务栏可能已经展开
+    delay: 0.4
+  - action: click_template
+    template: templates/mh_shi_men_button.png   # 用 click-template 截图并校验过的模板
+    threshold: 0.85
+    optional: true
+    delay: 0.6
+  - action: wait_text
+    query: "师门"
+    timeout: 5
+    optional: true
+  # 重复执行对话/选项点击，最多 10 轮；出现“师门任务完成”文字后自动结束
+  - action: loop
+    until_text: "师门任务完成"
+    max_iterations: 10
+    interval: 0.8
+    steps:
+      - action: click_template
+        template: templates/mh_dialog_option.png
+        threshold: 0.85
+        optional: true
+      - action: click
+        nx: 500
+        ny: 880
+        clicks: 1
+        delay: 0.5
+      - action: wait
+        seconds: 1.0
+  - action: log
+    message: "师门示例流程结束，请按实际界面调整模板与坐标"

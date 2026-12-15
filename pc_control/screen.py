@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import io
 import re
 import sys
@@ -39,6 +39,7 @@ class WindowInfo:
     width: int
     height: int
     is_minimized: bool = False
+    pid: int = 0
 
     def to_monitor_info(self) -> MonitorInfo:
         """Convert window bounds into a MonitorInfo region."""
@@ -49,6 +50,20 @@ class WindowInfo:
             width=self.width,
             height=self.height,
         )
+
+
+def parse_hwnd(value: str | int) -> int:
+    """Parse a window handle given as decimal or 0x-prefixed hex string/int."""
+    if isinstance(value, int):
+        hwnd = value
+    else:
+        raw = str(value).strip().lower()
+        if not raw:
+            raise ValueError("Empty window handle")
+        hwnd = int(raw, 16) if raw.startswith("0x") else int(raw, 10)
+    if hwnd <= 0:
+        raise ValueError(f"Invalid window handle: {value!r}")
+    return hwnd
 
 
 def enable_dpi_awareness() -> bool:
@@ -239,6 +254,11 @@ def find_windows(title_substring: str = "", visible_only: bool = True) -> list[W
         else:
             left, top, width, height = bounds
         is_minimized = is_iconic or left <= -30000 or top <= -30000
+        pid = wintypes.DWORD(0)
+        try:
+            user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+        except Exception:
+            pass
         results.append(
             WindowInfo(
                 hwnd=int(hwnd),
@@ -248,6 +268,7 @@ def find_windows(title_substring: str = "", visible_only: bool = True) -> list[W
                 width=width,
                 height=height,
                 is_minimized=is_minimized,
+                pid=int(pid.value),
             )
         )
         return True
@@ -375,6 +396,42 @@ def window_at_point(x: int, y: int) -> WindowInfo | None:
     return None
 
 
+def window_from_hwnd(hwnd: int) -> WindowInfo | None:
+    """Build WindowInfo for a specific top-level window handle, or None if invalid."""
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.windll.user32
+    handle = wintypes.HWND(int(hwnd))
+    if not user32.IsWindow(handle):
+        return None
+    length = user32.GetWindowTextLengthW(handle)
+    buf = ctypes.create_unicode_buffer(max(1, length + 1))
+    user32.GetWindowTextW(handle, buf, len(buf))
+    title = buf.value.strip()
+    bounds = _get_window_rect(int(hwnd))
+    if bounds is None:
+        return None
+    left, top, width, height = bounds
+    if width <= 0 or height <= 0:
+        return None
+    pid = wintypes.DWORD(0)
+    try:
+        user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+    except Exception:
+        pass
+    is_minimized = bool(user32.IsIconic(handle)) or left <= -30000 or top <= -30000
+    return WindowInfo(
+        hwnd=int(hwnd),
+        title=title,
+        left=left,
+        top=top,
+        width=width,
+        height=height,
+        is_minimized=is_minimized,
+        pid=int(pid.value),
+    )
+
+
 def focus_window(hwnd: int) -> bool:
     """Restore if minimized and bring the target window to the foreground."""
     if sys.platform != "win32":
@@ -462,21 +519,11 @@ def capture_screen(monitor_index: int = 1) -> tuple[Image.Image, MonitorInfo]:
     return img, info
 
 
-def capture_window(
-    title_substring: str,
+def _capture_window_info(
+    win: WindowInfo,
     focus: bool = True,
 ) -> tuple[Image.Image, MonitorInfo, WindowInfo]:
-    """Capture the first visible window whose title contains title_substring."""
-    matches = find_windows(title_substring, visible_only=True)
-    if not matches:
-        parts = split_dynamic_window_title(title_substring)
-        if parts is not None:
-            doc_prefix, app_suffix = parts
-            app_wins = find_windows(app_suffix, visible_only=True)
-            matches = rank_app_fallback_windows(app_wins, doc_prefix, app_suffix)
-    if not matches:
-        raise LookupError(f"No visible window matching {title_substring!r}")
-    win = matches[0]
+    """Focus (optionally), refresh bounds, and screen-capture a WindowInfo region."""
     if focus:
         focus_window(win.hwnd)
         # Re-read bounds in case restoring from minimized changed geometry
@@ -486,9 +533,8 @@ def capture_window(
             updated = _get_window_rect(win.hwnd)
         if updated is not None:
             on_screen = updated[0] > -30000 and updated[1] > -30000
-            win = WindowInfo(
-                hwnd=win.hwnd,
-                title=win.title,
+            win = replace(
+                win,
                 left=updated[0],
                 top=updated[1],
                 width=updated[2],
@@ -503,6 +549,28 @@ def capture_window(
     }
     img = _grab_region(region["left"], region["top"], region["width"], region["height"])
     return img, win.to_monitor_info(), win
+
+
+def capture_window(
+    title_substring: str,
+    focus: bool = True,
+) -> tuple[Image.Image, MonitorInfo, WindowInfo]:
+    """Capture the first visible window whose title contains title_substring."""
+    matches = find_windows(title_substring, visible_only=True)
+    if not matches:
+        raise LookupError(f"No visible window matching {title_substring!r}")
+    return _capture_window_info(matches[0], focus=focus)
+
+
+def capture_window_by_hwnd(
+    hwnd: int,
+    focus: bool = True,
+) -> tuple[Image.Image, MonitorInfo, WindowInfo]:
+    """Capture a specific top-level window by its HWND (stable for multi-instance windows)."""
+    win = window_from_hwnd(hwnd)
+    if win is None:
+        raise LookupError(f"No valid window for handle: {hwnd}")
+    return _capture_window_info(win, focus=focus)
 
 
 def compute_frame_diff(img_a: Image.Image, img_b: Image.Image) -> float:
